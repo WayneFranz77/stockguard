@@ -236,3 +236,74 @@ Uncalibrated tree-based quantile predictions did not adequately capture demand s
 - [ ] Rolling-window backtesting
 - [ ] Stockout-aware demand estimation
 - [ ] Validation using real operational inventory parameters
+
+### 4. Rolling-Origin Backtesting
+
+**File:** `src/backtest.py`
+
+- Evaluates temporal cutoffs without look-ahead leakage (`horizon_days=7`, `step_days=7`, `min_train_days=60`).
+- Tracks MAE, pinball loss, 80% prediction interval coverage, fill rates, stockouts, and realized costs.
+- Persists evaluation runs to `backtest_runs`.
+
+### 5. Guardrailed Planner Brief
+
+**File:** `src/brief.py` (with unit tests in `tests/test_brief.py`)
+
+- Queries only structured metrics from `backtest_runs` and `forecasts_quantile` (no invented numbers).
+- Optionally queries a local Ollama endpoint (`llama3.2:3b` by default) and falls back deterministically when offline or unreachable.
+
+## Schema & Date Column Notes
+
+- **`v_demand_features`:** Keys temporal features on `sale_date`.
+- **`forecasts_quantile`:** Keys forecast windows on `target_date` and `as_of_date`.
+
+## Rolling-Origin Backtest (10 Weekly Cutoffs, 7-Day Horizon)
+
+Evaluated across `2025-10-17` through `2025-12-19`:
+
+- **Forecast accuracy:** Beats `lag_1` naive MAE on all 10 cutoffs (`5.43-7.66` vs. `9.56-15.27`).
+- **Interval calibration:** 80% coverage spans `63.1%` (`2025-12-19`) to `81.0%` (`2025-12-05`), averaging ~`72%`.
+- **Service vs. cost trade-off:** Stochastic policy improves fill rate in 9 of 10 cutoffs (`~0.88-0.94`) and achieves lower cost in 5 of 10 cutoffs.
+
+| Cutoff     | MAE  | Naive | Cov.  | Stoch. Fill | Det. Fill | Stoch. Cost | Det. Cost  |
+| ---------- | ---- | ----- | ----- | ----------- | --------- | ----------- | ---------- |
+| 2025-10-17 | 6.63 | 11.67 | 69.0% |      0.8807 |    0.8771 |  278,813.97 | 279,563.58 |
+| 2025-10-24 | 5.67 | 10.88 | 76.2% |      0.9241 |    0.9225 |  264,479.15 | 264,177.69 |
+| 2025-10-31 | 5.43 |  9.87 | 71.4% |      0.9404 |    0.9402 |  252,573.52 | 252,969.05 |
+| 2025-11-07 | 6.73 | 11.55 | 70.2% |      0.9101 |    0.9079 |  266,157.01 | 266,612.20 |
+| 2025-11-14 | 5.90 |  9.56 | 71.4% |      0.9374 |    0.9350 |  269,197.79 | 269,117.61 |
+| 2025-11-21 | 6.20 | 10.13 | 71.4% |      0.9135 |    0.9134 |  272,563.97 | 272,208.83 |
+| 2025-11-28 | 7.44 | 12.40 | 65.5% |      0.8962 |    0.8952 |  307,198.71 | 306,876.55 |
+| 2025-12-05 | 6.36 | 12.20 | 81.0% |      0.9229 |    0.9202 |  298,526.16 | 299,110.28 |
+| 2025-12-12 | 6.74 | 11.24 | 77.4% |      0.9183 |    0.9176 |  300,612.24 | 300,697.65 |
+| 2025-12-19 | 7.66 | 15.27 | 63.1% |      0.9087 |    0.9090 |  320,540.82 | 320,481.68 |
+
+## Planner Brief Snapshot (Accumulated `horizon_days=7` Runs)
+
+Across 48 accumulated `backtest_runs` rows partitioned by `horizon_days=7` (including prior CLI and test runs):
+
+- **Mean model MAE:** `6.75` vs. `12.42` naive.
+- **Mean 80% coverage:** `73.3%`.
+- **Policy wins:** Stochastic beat deterministic fill rate in `37/48` cutoffs and cost in `29/48` cutoffs.
+
+## Repository Hygiene
+
+- Standalone Git repository inside `stockguard` with parent `.git` metadata removed to prevent nested tracking noise.
+- `.gitattributes` enforces LF line endings (`* text=auto eol=lf`), and `.gitignore` excludes `.venv/`, caches, build artifacts, and local DuckDB files.
+
+## Updated Project Status
+
+### Completed
+
+- [x] Data ingestion and SQL feature engineering (`v_demand_features`)
+- [x] LightGBM quantile forecasting (`P10`/`P50`/`P90` persisted to `forecasts_quantile`)
+- [x] Stochastic inventory optimization vs. deterministic `P50` baseline
+- [x] Rolling-origin backtesting (`src/backtest.py` -> `backtest_runs`)
+- [x] Guardrailed planner brief with deterministic fallback (`src/brief.py` + `tests/test_brief.py`)
+- [x] LF line-ending policy (`.gitattributes`)
+
+### Next Iterations
+
+- [ ] Split-conformal quantile calibration to lift 80% coverage closer to nominal target
+- [ ] Cost-unit alignment for `holding_cost_rate` in `src/backtest.py`
+- [ ] Stockout-aware demand censoring and operational MOQ/penalty parameters
