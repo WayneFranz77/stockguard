@@ -257,6 +257,20 @@ Uncalibrated tree-based quantile predictions did not adequately capture demand s
 - **`v_demand_features`:** Keys temporal features on `sale_date`.
 - **`forecasts_quantile`:** Keys forecast windows on `target_date` and `as_of_date`.
 
+## Quick Start & Reproducibility
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+python -m ruff check .
+python -m pytest -v
+```
+
+### Data Provenance
+- **Tracked / Synthetic baseline (`data/`):** Small sample/fixture data used by the v1 pipeline and unit tests so CI runs offline with zero external credentials.
+- **External datasets (local only, not committed):** Datasets used for upcoming stress-testing stages—such as **UCI Online Retail II**, **M5 Forecasting**, **FreshRetailNet-50K**, and **DataCo Smart Supply Chain**—are downloaded locally into an ignored data directory rather than committed to Git.
+
 ## Rolling-Origin Backtest (10 Weekly Cutoffs, 7-Day Horizon)
 
 Evaluated across `2025-10-17` through `2025-12-19`:

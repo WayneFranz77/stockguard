@@ -42,27 +42,9 @@ def _policy_metrics(
     return cost, fill_rate, stockouts
 
 
-def _policy_metrics(
-    order_qty: np.ndarray,
-    y_eval: np.ndarray,
-    unit_cost: np.ndarray,
-    hold_cost: np.ndarray,
-    penalty: np.ndarray,
-) -> tuple[float, float, int]:
-    fulfilled = np.minimum(order_qty, y_eval)
-    leftover = np.maximum(order_qty - y_eval, 0.0)
-    shortage = np.maximum(y_eval - order_qty, 0.0)
-    cost = float(np.sum(order_qty * unit_cost + leftover * hold_cost + shortage * penalty))
-    demand_sum = float(np.sum(y_eval))
-    fill_rate = float(np.sum(fulfilled) / demand_sum) if demand_sum > 0 else 1.0
-    stockouts = int(np.sum(shortage > 0))
-    return cost, fill_rate, stockouts
-
-
 def _ensure_backtest_table(conn) -> None:
     # Persist rolling-origin results so README and CI checks can query them deterministically.
-    conn.execute(
-        """
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS backtest_runs (
             cutoff_date DATE,
             horizon_days INTEGER,
@@ -80,8 +62,7 @@ def _ensure_backtest_table(conn) -> None:
             stochastic_stockouts INTEGER,
             deterministic_stockouts INTEGER
         )
-        """
-    )
+        """)
 
 
 def run_backtest(cfg: BacktestConfig | None = None) -> pd.DataFrame:
@@ -153,7 +134,8 @@ def run_backtest(cfg: BacktestConfig | None = None) -> pd.DataFrame:
                     verbose=-1,
                 )
                 model.fit(X_train, y_train)
-                preds[q] = np.clip(model.predict(X_eval), 0.0, None)
+                predicted = model.predict(X_eval)
+                preds[q] = np.clip(np.asarray(predicted, dtype=float), 0.0, None)
         except ImportError:
             q50_val = float(np.median(y_train))
             preds = {
@@ -182,9 +164,7 @@ def run_backtest(cfg: BacktestConfig | None = None) -> pd.DataFrame:
         q_stoch = np.minimum(cap, np.maximum(moq, w10 * q10 + w50 * q50 + w90 * q90))
         q_det = np.minimum(cap, np.maximum(moq, q50))
 
-        s_cost, s_fill, s_stockouts = _policy_metrics(
-            q_stoch, y_eval, unit_cost, hold_cost, penalty
-        )
+        s_cost, s_fill, s_stockouts = _policy_metrics(q_stoch, y_eval, unit_cost, hold_cost, penalty)
         d_cost, d_fill, d_stockouts = _policy_metrics(q_det, y_eval, unit_cost, hold_cost, penalty)
 
         records.append(
