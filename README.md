@@ -8,7 +8,7 @@ The project combines quantile-based demand forecasting with scenario-weighted in
 
 ## Architecture
 
-The pipeline consists of three main components.
+The pipeline consists of five main components.
 
 ### 1. Data Ingestion & Feature Engineering
 
@@ -53,6 +53,21 @@ The pipeline consists of three main components.
   - Warehouse capacity limits.
 - Minimizes expected inventory costs across demand scenarios.
 - Compares the stochastic optimization policy against a deterministic P50-based policy.
+
+### 4. Rolling-Origin Backtesting
+
+**File:** `src/backtest.py`
+
+- Evaluates temporal cutoffs without look-ahead leakage (`horizon_days=7`, `step_days=7`, `min_train_days=60`).
+- Tracks MAE, pinball loss, 80% prediction interval coverage, fill rates, stockouts, and realized costs.
+- Persists evaluation runs to `backtest_runs`.
+
+### 5. Guardrailed Planner Brief
+
+**File:** `src/brief.py` (with unit tests in `tests/test_brief.py`)
+
+- Queries only structured metrics from `backtest_runs` and `forecasts_quantile` (no invented numbers).
+- Optionally queries a local Ollama endpoint (`llama3.2:3b` by default) and falls back deterministically when offline or unreachable.
 
 ## Quickstart
 
@@ -109,13 +124,13 @@ python -m src.optimize
 **Unit tests**
 
 ```powershell
-pytest -v
+python -m pytest -v
 ```
 
 **Linting**
 
 ```powershell
-ruff check .
+python -m ruff check .
 ```
 
 ## Baseline Results
@@ -216,60 +231,33 @@ Uncalibrated tree-based quantile predictions did not adequately capture demand s
 | Pytest          | Automated testing                           |
 | Ruff            | Code quality and linting                    |
 
-## Project Status
-
-**Current stage:** Baseline pipeline implemented and evaluated on sample data.
-
-### Completed
-
-- [x] Data ingestion and SQL feature engineering
-- [x] LightGBM quantile forecasting
-- [x] Forecast evaluation using MAE and pinball loss
-- [x] Prediction interval coverage evaluation
-- [x] Stochastic inventory optimization
-- [x] Deterministic baseline comparison
-- [x] Initial failure mode analysis
-
-### Potential Improvements
-
-- [ ] Conformal prediction calibration
-- [ ] Rolling-window backtesting
-- [ ] Stockout-aware demand estimation
-- [ ] Validation using real operational inventory parameters
-
-### 4. Rolling-Origin Backtesting
-
-**File:** `src/backtest.py`
-
-- Evaluates temporal cutoffs without look-ahead leakage (`horizon_days=7`, `step_days=7`, `min_train_days=60`).
-- Tracks MAE, pinball loss, 80% prediction interval coverage, fill rates, stockouts, and realized costs.
-- Persists evaluation runs to `backtest_runs`.
-
-### 5. Guardrailed Planner Brief
-
-**File:** `src/brief.py` (with unit tests in `tests/test_brief.py`)
-
-- Queries only structured metrics from `backtest_runs` and `forecasts_quantile` (no invented numbers).
-- Optionally queries a local Ollama endpoint (`llama3.2:3b` by default) and falls back deterministically when offline or unreachable.
-
 ## Schema & Date Column Notes
 
 - **`v_demand_features`:** Keys temporal features on `sale_date`.
 - **`forecasts_quantile`:** Keys forecast windows on `target_date` and `as_of_date`.
 
-## Quick Start & Reproducibility
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-python -m ruff check .
-python -m pytest -v
-```
+## Data Provenance & Stage 1 Ingestion
 
 ### Data Provenance
+
 - **Tracked / Synthetic baseline (`data/`):** Small sample/fixture data used by the v1 pipeline and unit tests so CI runs offline with zero external credentials.
 - **External datasets (local only, not committed):** Datasets used for upcoming stress-testing stages—such as **UCI Online Retail II**, **M5 Forecasting**, **FreshRetailNet-50K**, and **DataCo Smart Supply Chain**—are downloaded locally into an ignored data directory rather than committed to Git.
+
+### Stage 1: Canonical Retail Ingestion (UCI Online Retail II)
+
+StockGuard provides a dedicated, backward-compatible ingestion pipeline in `src/ingest_retail.py` (leaving v1 `src/ingest.py` and `tests/test_ingest.py` untouched) that splits source records into three DuckDB tables:
+
+- `retail_sales_canonical` — positive gross sales rows (`units_sold > 0`) with canonical dates/timestamps and SKU normalization.
+- `retail_returns_canonical` — negative-quantity returns and cancellation metadata (`is_cancellation`, signed `quantity_signed`).
+- `retail_quarantine` — rejected or malformed rows (missing SKU/invoice, invalid/zero quantities, negative prices, unparseable timestamps, or positive-quantity cancellations) with `reject_reason` counts.
+
+#### Reliability & Lineage Safeguards
+
+- **Source identity & checksums:** Tracks `source_file` (project-relative when possible, or explicit `source_id`), `source_sha256`, `row_number`, `row_hash`, and `transaction_fingerprint`.
+- **Explicit date order:** Supports `date_order="dmy"` (default), `"mdy"`, and `"iso"` to prevent ambiguous slash-date guessing.
+- **Atomic writes & idempotency:** Wraps `DELETE` + `INSERT` operations in `BEGIN TRANSACTION` / `COMMIT` / `ROLLBACK`, supporting both replacement (`replace_existing_file=True`) and duplicate-safe appends (`replace_existing_file=False`).
+- **Test coverage:** Verified by 10 retail integration tests in `tests/test_ingest_retail.py` (15 total tests passing in the suite).
+- **Known limitation:** Migration/compatibility with older retail database schemas is deferred as a follow-up.
 
 ## Rolling-Origin Backtest (10 Weekly Cutoffs, 7-Day Horizon)
 
@@ -305,7 +293,7 @@ Across 48 accumulated `backtest_runs` rows partitioned by `horizon_days=7` (incl
 - Standalone Git repository inside `stockguard` with parent `.git` metadata removed to prevent nested tracking noise.
 - `.gitattributes` enforces LF line endings (`* text=auto eol=lf`), and `.gitignore` excludes `.venv/`, caches, build artifacts, and local DuckDB files.
 
-## Updated Project Status
+## Project Status
 
 ### Completed
 
@@ -314,10 +302,16 @@ Across 48 accumulated `backtest_runs` rows partitioned by `horizon_days=7` (incl
 - [x] Stochastic inventory optimization vs. deterministic `P50` baseline
 - [x] Rolling-origin backtesting (`src/backtest.py` -> `backtest_runs`)
 - [x] Guardrailed planner brief with deterministic fallback (`src/brief.py` + `tests/test_brief.py`)
-- [x] LF line-ending policy (`.gitattributes`)
+- [x] Stage 1 canonical UCI Online Retail II ingestion (`src/ingest_retail.py`, 10 integration tests, PR #2 merged)
+- [x] LF line-ending policy (`.gitattributes`) and CI checks (`ruff`, `pytest`)
 
 ### Next Iterations
 
 - [ ] Split-conformal quantile calibration to lift 80% coverage closer to nominal target
 - [ ] Cost-unit alignment for `holding_cost_rate` in `src/backtest.py`
 - [ ] Stockout-aware demand censoring and operational MOQ/penalty parameters
+- [ ] Legacy retail database schema migration/compatibility
+
+## License
+
+This project is licensed under the MIT License — see [LICENSE](LICENSE) for details.
