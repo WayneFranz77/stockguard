@@ -33,3 +33,6 @@ def test_ingest_and_feature_view(tmp_path: Path) -> None:
 
     finally:
         conn.close()
+
+        assert feat_count == counts["sales_daily"]
+        assert null_keys == 0
