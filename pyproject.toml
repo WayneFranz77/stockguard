@@ -11,6 +11,7 @@ dependencies = [
     "duckdb>=1.1.0",
     "numpy>=1.26.0",
     "pandas>=2.2.0",
+    "openpyxl>=3.1.5",
     "lightgbm>=4.5.0",
     "scikit-learn>=1.5.0",
     "scipy>=1.14.0",
@@ -32,6 +33,4 @@ include = ["src*"]
 line-length = 100
 target-version = "py311"
 [tool.pytest.ini_options]
-filterwarnings = [
-    "ignore:builtin type (SwigPy.*|swigvarlink) has no __module__ attribute:DeprecationWarning",
-]
+filterwarnings = ["ignore:builtin type (SwigPy.*|swigvarlink) has no __module__ attribute:DeprecationWarning"]

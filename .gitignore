@@ -11,3 +11,6 @@ __pycache__/
 .env
 
 .vscode/
+
+# External retail datasets
+/data/raw/online_retail_II.xlsx

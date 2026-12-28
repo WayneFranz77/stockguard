@@ -244,7 +244,7 @@ Ten integration tests verify:
 
 ## 4. Stage 2: Retail Demand and Return-Rate Views
 
-**Status: Locally implemented and tested; commit and CI validation pending.**
+**Status: Completed, tested, and merged into `master`.**
 
 **Files:**
 - `sql/retail_views.sql`
@@ -317,7 +317,57 @@ The complete local StockGuard suite reported:
 
 Ruff also passed after correcting two unused-variable warnings.
 
-GitHub Actions validation and merging remain pending.
+### Stage 3: UCI Online Retail II Batch Ingestion
+
+**Status: Excel ingestion implement** and validated locally.**
+
+**Branch:** `feat/stage3-retail-forecast`
+
+**Implementation:** `src/ingest_retail.py`
+
+Stage 3 extends canonical retail ingestion to support memory-efficient
+processing of large Excel workbooks.
+
+The implementation:
+
+- Reads Excel worksheets in configurable batches.
+- Processes sales, returns, and quarantined records separately.
+- Preserves source-file lineage and row-level identifiers.
+- Prevents duplicate imports.
+- Supports transactional source-file replacement.
+- Rolls back incomplete transactions.
+- Accumulates ingestion statistics across batches.
+
+#### Full Dataset Validation
+
+The UCI Online Retail II dataset was successfully processed using
+batches of 10,000 records.
+
+| Metric | Result |
+|----------------------|------------------|
+| Total records | 1,067,371 |
+| Sales records | 1,044,415 |
+| Returns records | 22,950 |
+| Quarantined records | 6 |
+| Processing time | 422.08 seconds |
+| Database verification | Passed |
+
+Quarantine reasons:
+
+- Invalid price: 5 records.
+- Cancellation with positive quantity: 1 record.
+
+The ingestion statistics matched the corresponding DuckDB table counts.
+
+Validation was performed using a temporary database to protect the
+existing StockGuard database.
+
+#### Current Limitations
+
+- Progress reporting is not yet implemented.
+- Real-data forecasting and optimisation remain future milestones.
+- Full-dataset ingestion performance has been measured in one local run.
+- Retail feature engineering requires further validation.
 
 ---
 
@@ -601,54 +651,7 @@ Real-data forecasting results will be reported separately from the synthetic bas
 
 ---
 
-## 13. Development Roadmap
-
-### Completed
-
-- [x] Sample-data ingestion and SQL feature engineering.
-- [x] LightGBM P10, P50, and P90 quantile forecasting.
-- [x] OR-Tools stochastic inventory optimisation.
-- [x] Deterministic P50 policy comparison.
-- [x] Rolling-origin backtesting.
-- [x] SQL-grounded planning brief with offline fallback.
-- [x] Stage 1 canonical retail ingestion.
-- [x] Ten retail ingestion integration tests.
-- [x] Automated pytest and Ruff CI checks.
-
-### In Progress
-
-- [ ] Stage 2 canonical retail demand and return-rate SQL views.
-- [ ] Stage 2 GitHub Actions validation and merge.
-
-### Planned
-
-- [ ] Integrate canonical retail demand into the forecasting pipeline.
-- [ ] Evaluate forecasting and optimisation on real retail datasets.
-- [ ] Improve prediction interval calibration.
-- [ ] Validate realistic inventory costs and operational constraints.
-- [ ] Address stockout-censored demand.
-- [ ] Introduce model monitoring and drift detection.
-- [ ] Add reproducible model retraining and versioning.
-- [ ] Implement a minimal FastAPI service.
-- [ ] Demonstrate a modest deployment.
-- [ ] Address legacy retail database schema migration if required.
-
-### Planned FastAPI Architecture
-
-FastAPI will remain a thin service layer.
-
-The initial API will expose:
-
-- `GET /health`
-- `GET /briefs/latest`
-
-Heavy processing, including ingestion, training, optimisation, and backtesting, will remain in CLI or batch workflows.
-
-Shared service functions will allow the CLI, tests, and API to reuse the same business logic.
-
----
-
-## 14. Technology Stack
+## 13. Technology Stack
 
 | Technology      | Purpose                              |
 |-----------------|--------------------------------------|
@@ -667,7 +670,7 @@ Shared service functions will allow the CLI, tests, and API to reuse the same bu
 
 ---
 
-## 15. Project Objectives
+## 14. Project Objectives
 
 StockGuard aims to demonstrate how probabilistic forecasting can support inventory decisions under uncertainty.
 
@@ -684,7 +687,7 @@ StockGuard is a portfolio engineering project and is not currently represented a
 
 ---
 
-## 16. License
+## 15. License
 
 This project is licensed under the MIT License.
 
