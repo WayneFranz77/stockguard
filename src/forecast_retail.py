@@ -1,0 +1,247 @@
+"""In-memory LightGBM quantile backtest for canonical retail sales."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+
+import duckdb
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+
+from src.config import Settings
+from src.retail_forecast_dataset import build_retail_forecast_dataset
+
+FORECAST_HORIZON_DAYS = 14
+INITIAL_STEP_DAYS = 14
+SOURCE_COVERAGE_CUTOFF = date(2011, 12, 8)
+TARGET_COLUMN = "target_gross_units_14d"
+FEATURE_COLUMNS = (
+    "gross_units_sold_at_cutoff",
+    "is_missing_sales_record_at_cutoff",
+    "lag_1",
+    "lag_7",
+    "lag_14",
+    "roll_mean_7",
+    "roll_mean_28",
+    "observed_sales_days_7",
+    "observed_sales_days_28",
+)
+QUANTILES = (0.1, 0.5, 0.9)
+
+
+@dataclass(frozen=True)
+class RetailBacktestResult:
+    """Metrics and held-out predictions, kept in memory."""
+
+    metrics: pd.DataFrame
+    predictions: pd.DataFrame
+
+
+def _as_date(value: date | str, name: str) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a date or ISO-format date string") from exc
+
+
+def generate_forecast_cutoffs(
+    first_cutoff_date: date | str,
+    last_cutoff_date: date | str,
+    step_days: int = INITIAL_STEP_DAYS,
+) -> list[date]:
+    """Return inclusive, chronological forecast cutoffs at a fixed day step."""
+    first = _as_date(first_cutoff_date, "first_cutoff_date")
+    last = _as_date(last_cutoff_date, "last_cutoff_date")
+    if step_days <= 0:
+        raise ValueError("step_days must be positive")
+    if last < first:
+        raise ValueError("last_cutoff_date must be on or after first_cutoff_date")
+
+    cutoffs = []
+    cutoff = first
+    while cutoff <= last:
+        cutoffs.append(cutoff)
+        cutoff += timedelta(days=step_days)
+    return cutoffs
+
+
+def build_retail_forecast_examples(
+    conn: duckdb.DuckDBPyConnection,
+    cutoff_dates: Sequence[date | str],
+    source_coverage_cutoff: date | str = SOURCE_COVERAGE_CUTOFF,
+) -> pd.DataFrame:
+    """Build and concatenate examples at the requested historical cutoffs."""
+    if not cutoff_dates:
+        raise ValueError("cutoff_dates must contain at least one cutoff")
+    examples = [build_retail_forecast_dataset(conn, cutoff, source_coverage_cutoff) for cutoff in cutoff_dates]
+    return pd.concat(examples, ignore_index=True)
+
+
+def pinball_loss(y_true: np.ndarray, y_pred: np.ndarray, quantile: float) -> float:
+    """Calculate mean pinball loss for one quantile."""
+    errors = y_true - y_pred
+    return float(np.mean(np.maximum(quantile * errors, (quantile - 1) * errors)))
+
+
+def calculate_retail_metrics(
+    y_true: np.ndarray,
+    p10: np.ndarray,
+    p50: np.ndarray,
+    p90: np.ndarray,
+) -> dict[str, float]:
+    """Calculate point, quantile, interval, and signed-bias metrics."""
+    if len(y_true) == 0:
+        raise ValueError("metrics require at least one complete target")
+    return {
+        "p50_mae": float(np.mean(np.abs(y_true - p50))),
+        "pinball_p10": pinball_loss(y_true, p10, 0.1),
+        "pinball_p50": pinball_loss(y_true, p50, 0.5),
+        "pinball_p90": pinball_loss(y_true, p90, 0.9),
+        "p10_p90_coverage": float(np.mean((y_true >= p10) & (y_true <= p90))),
+        "mean_prediction_interval_width": float(np.mean(p90 - p10)),
+        "p50_signed_bias": float(np.mean(p50 - y_true)),
+    }
+
+
+def _validate_forecast_examples(examples: pd.DataFrame) -> None:
+    cutoff_dates = pd.to_datetime(examples["cutoff_date"]).dt.normalize()
+    keys = pd.DataFrame({"sku_id": examples["sku_id"], "cutoff_date": cutoff_dates})
+    if keys.duplicated().any():
+        raise ValueError("forecast examples contain duplicate (sku_id, cutoff_date) rows")
+
+    try:
+        feature_values = examples.loc[:, FEATURE_COLUMNS].apply(pd.to_numeric, errors="raise")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("forecast features must be numeric") from exc
+    feature_array = feature_values.to_numpy(dtype=float, na_value=np.nan)
+    if np.isinf(feature_array).any():
+        raise ValueError("forecast features cannot contain positive or negative infinity")
+
+    try:
+        complete_targets = pd.to_numeric(examples[TARGET_COLUMN], errors="raise").dropna()
+    except (TypeError, ValueError) as exc:
+        raise ValueError("complete forecast targets must be numeric") from exc
+    target_array = complete_targets.to_numpy(dtype=float, na_value=np.nan)
+    if np.isinf(target_array).any():
+        raise ValueError("complete forecast targets must be finite")
+    if (target_array < 0).any():
+        raise ValueError("complete forecast targets must be non-negative")
+
+
+def _feature_frame(rows: pd.DataFrame) -> pd.DataFrame:
+    missing_columns = set(FEATURE_COLUMNS).difference(rows.columns)
+    if missing_columns:
+        raise ValueError(f"forecast examples are missing features: {sorted(missing_columns)}")
+    # Keep null feature values as NaN; LightGBM handles them natively.
+    return rows.loc[:, list(FEATURE_COLUMNS)].astype("float64")
+
+
+def _predict_quantiles(
+    train: pd.DataFrame,
+    evaluate: pd.DataFrame,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    x_train = _feature_frame(train)
+    x_evaluate = _feature_frame(evaluate)
+    y_train = train[TARGET_COLUMN].to_numpy(dtype=float)
+    raw_predictions = []
+
+    for quantile in QUANTILES:
+        model = lgb.LGBMRegressor(
+            objective="quantile",
+            alpha=quantile,
+            n_estimators=300,
+            learning_rate=0.05,
+            num_leaves=15,
+            min_child_samples=20,
+            random_state=seed,
+            verbose=-1,
+        )
+        model.fit(x_train, y_train)
+        raw_predictions.append(np.maximum(np.asarray(model.predict(x_evaluate), dtype=float), 0.0))
+
+    raw_p10, p50, raw_p90 = raw_predictions
+    # Reconcile the outer quantiles around the median rather than moving P50.
+    p10 = np.minimum(raw_p10, p50)
+    p90 = np.maximum(raw_p90, p50)
+    return p10, p50, p90
+
+
+def backtest_retail_examples(
+    examples: pd.DataFrame,
+    settings: Settings | None = None,
+) -> RetailBacktestResult:
+    """Evaluate every cutoff after the first using only labels available then."""
+    required = {"sku_id", "cutoff_date", "target_end_date", TARGET_COLUMN, *FEATURE_COLUMNS}
+    missing_columns = required.difference(examples.columns)
+    if missing_columns:
+        raise ValueError(f"forecast examples are missing columns: {sorted(missing_columns)}")
+    if examples.empty:
+        raise ValueError("forecast examples are empty")
+
+    _validate_forecast_examples(examples)
+    cfg = settings or Settings()
+    rows = examples.copy()
+    rows["cutoff_date"] = pd.to_datetime(rows["cutoff_date"]).dt.normalize()
+    rows["target_end_date"] = pd.to_datetime(rows["target_end_date"]).dt.normalize()
+    cutoffs = [pd.Timestamp(value) for value in sorted(rows["cutoff_date"].dropna().unique())]
+    if len(cutoffs) < 2:
+        raise ValueError("at least two historical cutoffs are required")
+
+    metrics_records = []
+    prediction_frames = []
+    # The first cutoff establishes the initial historical examples; later cutoffs
+    # are evaluation origins with at least one possible prior target window.
+    for evaluation_cutoff in cutoffs[1:]:
+        training = rows[(rows["cutoff_date"] < evaluation_cutoff) & (rows["target_end_date"] <= evaluation_cutoff)].dropna(subset=[TARGET_COLUMN, "target_end_date"])
+        evaluation = rows[rows["cutoff_date"] == evaluation_cutoff].dropna(subset=[TARGET_COLUMN, "target_end_date"])
+        if evaluation.empty:
+            continue
+        if training.empty:
+            raise ValueError(f"no complete training targets are available by " f"evaluation cutoff {evaluation_cutoff.date()}")
+
+        y_true = evaluation[TARGET_COLUMN].to_numpy(dtype=float)
+        p10, p50, p90 = _predict_quantiles(training, evaluation, cfg.seed)
+        metrics_records.append(
+            {
+                "cutoff_date": evaluation_cutoff.date(),
+                "training_rows": len(training),
+                "evaluation_rows": len(evaluation),
+                **calculate_retail_metrics(y_true, p10, p50, p90),
+            }
+        )
+
+        predicted = evaluation[["sku_id", "cutoff_date", "target_end_date"]].copy()
+        predicted["actual"] = y_true
+        predicted["p10"] = p10
+        predicted["p50"] = p50
+        predicted["p90"] = p90
+        prediction_frames.append(predicted)
+
+    if not metrics_records:
+        raise ValueError("no complete evaluation targets were available")
+    return RetailBacktestResult(
+        metrics=pd.DataFrame(metrics_records),
+        predictions=pd.concat(prediction_frames, ignore_index=True),
+    )
+
+
+def run_retail_quantile_backtest(
+    conn: duckdb.DuckDBPyConnection,
+    first_cutoff_date: date | str,
+    last_cutoff_date: date | str,
+    source_coverage_cutoff: date | str = SOURCE_COVERAGE_CUTOFF,
+    step_days: int = INITIAL_STEP_DAYS,
+    settings: Settings | None = None,
+) -> RetailBacktestResult:
+    """Build historical examples and run the in-memory quantile backtest."""
+    cutoffs = generate_forecast_cutoffs(first_cutoff_date, last_cutoff_date, step_days)
+    examples = build_retail_forecast_examples(conn, cutoffs, source_coverage_cutoff)
+    return backtest_retail_examples(examples, settings)
