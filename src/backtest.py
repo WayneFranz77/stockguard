@@ -65,9 +65,13 @@ def _ensure_backtest_table(conn) -> None:
         """)
 
 
-def run_backtest(cfg: BacktestConfig | None = None) -> pd.DataFrame:
+def run_backtest(cfg: BacktestConfig | None = None, settings: Settings | None = None) -> pd.DataFrame:
     cfg = cfg or BacktestConfig()
-    conn = get_connection(Settings().resolved_db_path)
+    settings = settings if settings is not None else Settings()
+
+    # Use the same database configuration for reading and persisting results.
+    conn = get_connection(settings.resolved_db_path)
+
     try:
         _ensure_backtest_table(conn)
         df = conn.execute("SELECT * FROM v_demand_features ORDER BY sale_date, sku_id").df()
@@ -130,7 +134,7 @@ def run_backtest(cfg: BacktestConfig | None = None) -> pd.DataFrame:
                     n_estimators=120,
                     learning_rate=0.05,
                     num_leaves=31,
-                    random_state=42,
+                    random_state=settings.seed,
                     verbose=-1,
                 )
                 model.fit(X_train, y_train)
@@ -191,7 +195,7 @@ def run_backtest(cfg: BacktestConfig | None = None) -> pd.DataFrame:
     if result.empty:
         raise RuntimeError("No valid rolling backtest cutoffs generated; check dataset date span.")
 
-    conn = get_connection(Settings().resolved_db_path)
+    conn = get_connection(settings.resolved_db_path)
     try:
         _ensure_backtest_table(conn)
         conn.execute("DELETE FROM backtest_runs WHERE horizon_days = ?", [cfg.horizon_days])
