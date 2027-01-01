@@ -113,6 +113,39 @@ def test_target_covers_exactly_fourteen_days_after_cutoff(
     assert sku_b["target_gross_units_14d"] == 0.0
 
 
+def test_seasonal_naive_repeats_the_last_week_profile_for_fourteen_days(
+    retail_connection: duckdb.DuckDBPyConnection,
+) -> None:
+    retail_connection.executemany(
+        """
+        INSERT INTO retail_sales_canonical
+        VALUES ('SKU-A', ?, ?, 2.0, 'fixture.csv')
+        """,
+        [
+            (date(2025, 1, 25), 2),
+            (date(2025, 1, 26), 3),
+            (date(2025, 1, 27), 5),
+            (date(2025, 1, 28), 7),
+            (date(2025, 1, 29), 11),
+        ],
+    )
+
+    result = _dataset(retail_connection).set_index("sku_id")
+
+    # Jan 30-31 already have 1 and 31 units; all seven daily values repeat twice.
+    assert result.loc["SKU-A", "seasonal_naive_forecast_14d"] == 120.0
+
+
+def test_missing_historical_sales_days_contribute_zero_to_seasonal_total(
+    retail_connection: duckdb.DuckDBPyConnection,
+) -> None:
+    result = _dataset(retail_connection).set_index("sku_id")
+
+    # Only Jan 30 and Jan 31 have sales in the trailing calendar week.
+    assert result.loc["SKU-A", "seasonal_naive_forecast_14d"] == 64.0
+    assert result.loc["SKU-B", "seasonal_naive_forecast_14d"] == 0.0
+
+
 def test_sales_after_cutoff_do_not_change_features(
     retail_connection: duckdb.DuckDBPyConnection,
 ) -> None:
@@ -121,7 +154,10 @@ def test_sales_after_cutoff_do_not_change_features(
     retail_connection.execute("""
         UPDATE retail_sales_canonical
         SET units_sold = 9000
-        WHERE sku_id = 'SKU-A' AND sale_date = DATE '2025-02-01'
+        WHERE sku_id = 'SKU-A'
+          AND sale_date IN (DATE '2025-02-01', DATE '2025-02-14');
+        INSERT INTO retail_sales_canonical VALUES
+            ('SKU-A', DATE '2025-02-08', 9000, 2.0, 'fixture.csv');
     """)
     after = _dataset(retail_connection).set_index("sku_id").loc["SKU-A"].to_dict()
 
@@ -131,13 +167,14 @@ def test_sales_after_cutoff_do_not_change_features(
         "lag_1",
         "lag_7",
         "lag_14",
+        "seasonal_naive_forecast_14d",
         "roll_mean_7",
         "roll_mean_28",
         "observed_sales_days_7",
         "observed_sales_days_28",
     ]
     assert all((pd.isna(before[column]) and pd.isna(after[column])) or before[column] == after[column] for column in feature_columns)
-    assert after["target_gross_units_14d"] == before["target_gross_units_14d"] + 8998
+    assert after["target_gross_units_14d"] == before["target_gross_units_14d"] + 26995
 
 
 def test_sku_history_features_are_isolated(

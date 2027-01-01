@@ -15,7 +15,7 @@ The project emphasises:
 - Automated testing and continuous integration.
 - Transparent reporting of successful and unsuccessful modelling decisions.
 
-> **Project maturity:** StockGuard is an actively developed AI/ML engineering portfolio project, not a commercially deployed production system. Current forecasting and optimisation results are based on reproducible sample data. Canonical retail ingestion is implemented and tested, while real-data forecasting evaluation, monitoring, and deployment remain future milestones.
+> **Project maturity:** StockGuard is an actively developed AI/ML engineering portfolio project, not a commercially deployed production system. Sample-data forecasting and optimisation results are available, along with a historical rolling-origin forecasting evaluation on canonical retail data. Canonical retail monitoring, integration with inventory optimisation, and deployment remain future milestones.
 
 ---
 
@@ -112,6 +112,42 @@ The evaluation includes:
 
 Results are persisted to `backtest_runs`.
 
+### Seasonal-Naive Retail Benchmark
+
+The canonical retail forecast pipeline provides a point-only seasonal-naive
+benchmark for a 14-day rolling-origin evaluation. At each cutoff, it sums each
+SKU's gross demand over the seven calendar days ending at and including the
+cutoff, then repeats that weekly demand twice. It uses only observations
+available at the cutoff; days 8–14 repeat the first-week forecast rather than
+using future actuals. Missing sales records contribute zero to the weekly sum,
+matching the existing gross-demand target aggregation.
+
+The benchmark reports point MAE and signed bias (`forecast - actual`), using the
+same definitions as LightGBM's P50 metrics. It does not produce prediction
+intervals. Run `run_retail_seasonal_naive_backtest` with the same cutoff range
+and step as `run_retail_quantile_backtest` to compare matching origins.
+
+#### Canonical Retail Rolling-Origin Results
+
+The comparison below pools **45,512 predictions** from **10 historical rolling
+validation origins**, using a 14-day horizon. Origins run from 2011-07-07 through
+2011-11-10.
+
+| Model | Pooled MAE (units) | Pooled signed bias (units) |
+|---|---:|---:|
+| LightGBM P50 | 30.251862 | -18.778618 |
+| Seasonal-naive | 39.479654 | -2.644709 |
+
+LightGBM's pooled MAE is **9.227792 units lower** (approximately **23.37%**
+lower) than the seasonal-naive MAE. The trade-off is signed bias: both models
+underforecast on average, but the seasonal-naive result is closer to zero in
+absolute terms. Thus LightGBM has lower absolute error, while seasonal-naive has
+lower absolute pooled bias.
+
+These are historical rolling-origin results and do not establish future
+forecasting performance. The final holdout origin, **2011-11-24**, remains
+untouched and was not evaluated.
+
 ### 1.6 Guardrailed Planning Brief
 
 **File:** `src/brief.py`
@@ -147,7 +183,7 @@ The objective is to make forecasting and optimisation results easier to interpre
 
 The original forecasting pipeline and the newer canonical retail ingestion pipeline are currently separate.
 
-Canonical retail data has not yet been fully integrated into the published forecasting and optimisation results.
+The canonical retail forecast results below are an offline historical benchmark; canonical forecasts are not yet integrated with the inventory optimisation results.
 
 ---
 

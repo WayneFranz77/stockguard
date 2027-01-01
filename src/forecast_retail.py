@@ -18,6 +18,7 @@ FORECAST_HORIZON_DAYS = 14
 INITIAL_STEP_DAYS = 14
 SOURCE_COVERAGE_CUTOFF = date(2011, 12, 8)
 TARGET_COLUMN = "target_gross_units_14d"
+SEASONAL_NAIVE_FORECAST_COLUMN = "seasonal_naive_forecast_14d"
 FEATURE_COLUMNS = (
     "gross_units_sold_at_cutoff",
     "is_missing_sales_record_at_cutoff",
@@ -35,6 +36,14 @@ QUANTILES = (0.1, 0.5, 0.9)
 @dataclass(frozen=True)
 class RetailBacktestResult:
     """Metrics and held-out predictions, kept in memory."""
+
+    metrics: pd.DataFrame
+    predictions: pd.DataFrame
+
+
+@dataclass(frozen=True)
+class RetailSeasonalNaiveResult:
+    """Point metrics and predictions for the seasonal-naive benchmark."""
 
     metrics: pd.DataFrame
     predictions: pd.DataFrame
@@ -110,19 +119,30 @@ def calculate_retail_metrics(
     }
 
 
-def _validate_forecast_examples(examples: pd.DataFrame) -> None:
+def calculate_point_forecast_metrics(y_true: np.ndarray, prediction: np.ndarray) -> dict[str, float]:
+    """Calculate point MAE and signed bias using the retail P50 definitions."""
+    if len(y_true) == 0:
+        raise ValueError("metrics require at least one complete target")
+    return {
+        "point_mae": float(np.mean(np.abs(y_true - prediction))),
+        "point_signed_bias": float(np.mean(prediction - y_true)),
+    }
+
+
+def _validate_forecast_examples(examples: pd.DataFrame, validate_features: bool = True) -> None:
     cutoff_dates = pd.to_datetime(examples["cutoff_date"]).dt.normalize()
     keys = pd.DataFrame({"sku_id": examples["sku_id"], "cutoff_date": cutoff_dates})
     if keys.duplicated().any():
         raise ValueError("forecast examples contain duplicate (sku_id, cutoff_date) rows")
 
-    try:
-        feature_values = examples.loc[:, FEATURE_COLUMNS].apply(pd.to_numeric, errors="raise")
-    except (TypeError, ValueError) as exc:
-        raise ValueError("forecast features must be numeric") from exc
-    feature_array = feature_values.to_numpy(dtype=float, na_value=np.nan)
-    if np.isinf(feature_array).any():
-        raise ValueError("forecast features cannot contain positive or negative infinity")
+    if validate_features:
+        try:
+            feature_values = examples.loc[:, FEATURE_COLUMNS].apply(pd.to_numeric, errors="raise")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("forecast features must be numeric") from exc
+        feature_array = feature_values.to_numpy(dtype=float, na_value=np.nan)
+        if np.isinf(feature_array).any():
+            raise ValueError("forecast features cannot contain positive or negative infinity")
 
     try:
         complete_targets = pd.to_numeric(examples[TARGET_COLUMN], errors="raise").dropna()
@@ -233,6 +253,79 @@ def backtest_retail_examples(
     )
 
 
+def backtest_retail_seasonal_naive_examples(examples: pd.DataFrame) -> RetailSeasonalNaiveResult:
+    """Evaluate the seasonal-naive point forecast at each rolling origin."""
+    required = {
+        "sku_id",
+        "cutoff_date",
+        "target_end_date",
+        TARGET_COLUMN,
+        SEASONAL_NAIVE_FORECAST_COLUMN,
+    }
+    missing_columns = required.difference(examples.columns)
+    if missing_columns:
+        raise ValueError(f"forecast examples are missing columns: {sorted(missing_columns)}")
+    if examples.empty:
+        raise ValueError("forecast examples are empty")
+
+    _validate_forecast_examples(examples, validate_features=False)
+    try:
+        forecasts = pd.to_numeric(examples[SEASONAL_NAIVE_FORECAST_COLUMN], errors="raise")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("seasonal-naive forecasts must be numeric") from exc
+    forecast_array = forecasts.to_numpy(dtype=float, na_value=np.nan)
+    if not np.isfinite(forecast_array).all() or (forecast_array < 0).any():
+        raise ValueError("seasonal-naive forecasts must be finite and non-negative")
+
+    rows = examples.copy()
+    rows["cutoff_date"] = pd.to_datetime(rows["cutoff_date"]).dt.normalize()
+    rows["target_end_date"] = pd.to_datetime(rows["target_end_date"]).dt.normalize()
+    cutoffs = [pd.Timestamp(value) for value in sorted(rows["cutoff_date"].dropna().unique())]
+    if len(cutoffs) < 2:
+        raise ValueError("at least two historical cutoffs are required")
+
+    metrics_records = []
+    prediction_frames = []
+    # Match LightGBM's convention: the first cutoff establishes history; later ones are origins.
+    for evaluation_cutoff in cutoffs[1:]:
+        training = rows[
+            (rows["cutoff_date"] < evaluation_cutoff)
+            & (rows["target_end_date"] <= evaluation_cutoff)
+        ].dropna(subset=[TARGET_COLUMN, "target_end_date"])
+        evaluation = rows[rows["cutoff_date"] == evaluation_cutoff].dropna(
+            subset=[TARGET_COLUMN, "target_end_date"]
+        )
+        if evaluation.empty:
+            continue
+        if training.empty:
+            raise ValueError(
+                f"no complete training targets are available by evaluation cutoff "
+                f"{evaluation_cutoff.date()}"
+            )
+
+        y_true = evaluation[TARGET_COLUMN].to_numpy(dtype=float)
+        prediction = evaluation[SEASONAL_NAIVE_FORECAST_COLUMN].to_numpy(dtype=float)
+        metrics_records.append(
+            {
+                "cutoff_date": evaluation_cutoff.date(),
+                "evaluation_rows": len(evaluation),
+                **calculate_point_forecast_metrics(y_true, prediction),
+            }
+        )
+
+        predicted = evaluation[["sku_id", "cutoff_date", "target_end_date"]].copy()
+        predicted["actual"] = y_true
+        predicted["point_forecast"] = prediction
+        prediction_frames.append(predicted)
+
+    if not metrics_records:
+        raise ValueError("no complete evaluation targets were available")
+    return RetailSeasonalNaiveResult(
+        metrics=pd.DataFrame(metrics_records),
+        predictions=pd.concat(prediction_frames, ignore_index=True),
+    )
+
+
 def run_retail_quantile_backtest(
     conn: duckdb.DuckDBPyConnection,
     first_cutoff_date: date | str,
@@ -245,3 +338,16 @@ def run_retail_quantile_backtest(
     cutoffs = generate_forecast_cutoffs(first_cutoff_date, last_cutoff_date, step_days)
     examples = build_retail_forecast_examples(conn, cutoffs, source_coverage_cutoff)
     return backtest_retail_examples(examples, settings)
+
+
+def run_retail_seasonal_naive_backtest(
+    conn: duckdb.DuckDBPyConnection,
+    first_cutoff_date: date | str,
+    last_cutoff_date: date | str,
+    source_coverage_cutoff: date | str = SOURCE_COVERAGE_CUTOFF,
+    step_days: int = INITIAL_STEP_DAYS,
+) -> RetailSeasonalNaiveResult:
+    """Build the same cutoff examples and run the point-only seasonal benchmark."""
+    cutoffs = generate_forecast_cutoffs(first_cutoff_date, last_cutoff_date, step_days)
+    examples = build_retail_forecast_examples(conn, cutoffs, source_coverage_cutoff)
+    return backtest_retail_seasonal_naive_examples(examples)

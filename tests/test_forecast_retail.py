@@ -20,6 +20,7 @@ def _examples() -> pd.DataFrame:
                 "cutoff_date": cutoff,
                 "target_end_date": cutoff + pd.Timedelta(days=14),
                 "target_gross_units_14d": float(cutoff_index + 4),
+                forecast_retail.SEASONAL_NAIVE_FORECAST_COLUMN: float((cutoff_index + 1) * 2),
                 **{feature: float(cutoff_index) for feature in forecast_retail.FEATURE_COLUMNS},
             }
         )
@@ -188,12 +189,85 @@ def test_retail_metrics_match_hand_calculated_values() -> None:
     assert metrics["p50_signed_bias"] == 0.0
 
 
+def test_point_metrics_match_the_lightgbm_p50_definitions() -> None:
+    actual = np.array([0.0, 10.0])
+    prediction = np.array([2.0, 8.0])
+
+    metrics = forecast_retail.calculate_point_forecast_metrics(actual, prediction)
+
+    assert metrics["point_mae"] == 2.0
+    assert metrics["point_signed_bias"] == 0.0
+
+
+def test_seasonal_naive_is_deterministic_and_emits_no_intervals() -> None:
+    examples = _examples()
+
+    first = forecast_retail.backtest_retail_seasonal_naive_examples(examples)
+    second = forecast_retail.backtest_retail_seasonal_naive_examples(examples)
+
+    pd.testing.assert_frame_equal(first.metrics, second.metrics)
+    pd.testing.assert_frame_equal(first.predictions, second.predictions)
+    assert "point_forecast" in first.predictions
+    assert not {"p10", "p50", "p90"}.intersection(first.predictions.columns)
+
+
+def test_seasonal_naive_does_not_require_lightgbm_features() -> None:
+    examples = _examples().drop(columns=list(forecast_retail.FEATURE_COLUMNS))
+
+    result = forecast_retail.backtest_retail_seasonal_naive_examples(examples)
+
+    assert len(result.predictions) == 2
+
+
+def test_seasonal_naive_uses_the_same_ten_rolling_origins_as_lightgbm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cutoffs = forecast_retail.generate_forecast_cutoffs("2020-01-01", "2020-05-20")
+    examples = _examples().iloc[[0]].copy()
+    rows = []
+    for index, cutoff in enumerate(cutoffs):
+        row = examples.iloc[0].to_dict()
+        row.update(
+            sku_id="SKU-A",
+            cutoff_date=cutoff,
+            target_end_date=cutoff + pd.Timedelta(days=14),
+            target_gross_units_14d=float(index + 1),
+            seasonal_naive_forecast_14d=float(index + 2),
+        )
+        rows.append(row)
+    examples = pd.DataFrame(rows)
+
+    class ConstantModel:
+        def __init__(self, **kwargs):
+            pass
+
+        def fit(self, features, targets):
+            pass
+
+        def predict(self, features):
+            return np.full(len(features), 4.0)
+
+    monkeypatch.setattr(forecast_retail.lgb, "LGBMRegressor", ConstantModel)
+    lightgbm_result = forecast_retail.backtest_retail_examples(examples)
+    seasonal_result = forecast_retail.backtest_retail_seasonal_naive_examples(examples)
+
+    assert len(seasonal_result.metrics) == 10
+    assert seasonal_result.metrics["cutoff_date"].tolist() == lightgbm_result.metrics[
+        "cutoff_date"
+    ].tolist()
+    assert seasonal_result.predictions[["sku_id", "cutoff_date", "target_end_date"]].equals(
+        lightgbm_result.predictions[["sku_id", "cutoff_date", "target_end_date"]]
+    )
+
+
 def test_empty_training_data_fails_explicitly() -> None:
     examples = _examples().iloc[:2].copy()
     examples.loc[0, "target_gross_units_14d"] = np.nan
 
     with pytest.raises(ValueError, match="no complete training targets"):
         forecast_retail.backtest_retail_examples(examples)
+    with pytest.raises(ValueError, match="no complete training targets"):
+        forecast_retail.backtest_retail_seasonal_naive_examples(examples)
 
 
 def test_models_use_requested_reproducible_parameters(monkeypatch: pytest.MonkeyPatch) -> None:
