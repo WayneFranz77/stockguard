@@ -5,7 +5,6 @@ from pathlib import Path
 import duckdb
 import pytest
 
-
 SQL_DIR = Path(__file__).resolve().parents[1] / "sql"
 RETAIL_VIEWS_SQL = SQL_DIR / "retail_views.sql"
 RETAIL_FEATURES_SQL = SQL_DIR / "retail_features.sql"
