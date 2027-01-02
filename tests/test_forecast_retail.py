@@ -270,12 +270,8 @@ def test_retail_backtest_predictions_replacement_is_idempotent() -> None:
             conn,
             _retail_prediction_result(cutoff=cutoff, p50=9.0),
         )
-        count = conn.execute(
-            "SELECT COUNT(*) FROM retail_backtest_predictions"
-        ).fetchone()[0]
-        p50 = conn.execute(
-            "SELECT p50 FROM retail_backtest_predictions"
-        ).fetchone()[0]
+        count = conn.execute("SELECT COUNT(*) FROM retail_backtest_predictions").fetchone()[0]
+        p50 = conn.execute("SELECT p50 FROM retail_backtest_predictions").fetchone()[0]
     finally:
         conn.close()
 
@@ -365,9 +361,7 @@ def test_retail_backtest_predictions_transaction_rolls_back() -> None:
             FROM retail_backtest_predictions
             """
         ).fetchone()
-        count = conn.execute(
-            "SELECT COUNT(*) FROM retail_backtest_predictions"
-        ).fetchone()[0]
+        count = conn.execute("SELECT COUNT(*) FROM retail_backtest_predictions").fetchone()[0]
         usable = conn.execute("SELECT 1").fetchone()[0]
     finally:
         conn.close()
@@ -459,6 +453,95 @@ def test_retail_feature_experiment_preserves_baseline_features() -> None:
     assert len(forecast_retail.EXPERIMENT_FEATURE_COLUMNS) == (
         len(forecast_retail.FEATURE_COLUMNS) + 1
     )
+    assert forecast_retail.ROLL_SUM_14_FEATURE_COLUMNS == (
+        *forecast_retail.FEATURE_COLUMNS,
+        "roll_sum_14",
+    )
+    assert len(forecast_retail.ROLL_SUM_14_FEATURE_COLUMNS) == (
+        len(forecast_retail.FEATURE_COLUMNS) + 1
+    )
+    assert forecast_retail.RETAIL_QUANTILE_ROLL_SUM_14_MODEL_NAME == (
+        "lgbm_quantile_retail_v1_plus_roll_sum14"
+    )
+
+
+def test_roll_sum_14_experiment_has_identical_keys_and_actuals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fit_features = []
+    predict_features = []
+    constructor_kwargs = []
+
+    class CaptureModel:
+        def __init__(self, **kwargs):
+            constructor_kwargs.append(kwargs)
+
+        def fit(self, features, targets):
+            fit_features.append((features.copy(), targets.copy()))
+
+        def predict(self, features):
+            predict_features.append(features.copy())
+            return np.ones(len(features))
+
+    monkeypatch.setattr(forecast_retail.lgb, "LGBMRegressor", CaptureModel)
+    examples = _examples()
+    examples["roll_sum_14"] = [
+        float(cutoff_index + 1) * 14.0 for cutoff_index in range(len(examples))
+    ]
+
+    baseline = forecast_retail.backtest_retail_examples(examples, Settings(seed=123))
+    experiment = forecast_retail.backtest_retail_examples(
+        examples,
+        Settings(seed=123),
+        forecast_retail.ROLL_SUM_14_FEATURE_COLUMNS,
+    )
+
+    pd.testing.assert_frame_equal(
+        baseline.predictions[["sku_id", "cutoff_date", "target_end_date", "actual"]],
+        experiment.predictions[["sku_id", "cutoff_date", "target_end_date", "actual"]],
+    )
+
+    assert len(fit_features) == 12
+    assert len(predict_features) == 12
+
+    for features, targets in fit_features[:6]:
+        assert tuple(features.columns) == forecast_retail.FEATURE_COLUMNS
+        assert len(features) == len(targets)
+
+    for features, targets in fit_features[6:]:
+        assert tuple(features.columns) == forecast_retail.ROLL_SUM_14_FEATURE_COLUMNS
+        assert len(features) == len(targets)
+
+    for features in predict_features[:6]:
+        assert tuple(features.columns) == forecast_retail.FEATURE_COLUMNS
+
+    for features in predict_features[6:]:
+        assert tuple(features.columns) == forecast_retail.ROLL_SUM_14_FEATURE_COLUMNS
+
+    baseline_fit_rows = [len(features) for features, _ in fit_features[:6]]
+    experiment_fit_rows = [len(features) for features, _ in fit_features[6:]]
+    assert experiment_fit_rows == baseline_fit_rows
+
+    baseline_predict_rows = [len(features) for features in predict_features[:6]]
+    experiment_predict_rows = [len(features) for features in predict_features[6:]]
+    assert experiment_predict_rows == baseline_predict_rows
+
+    baseline_kwargs = constructor_kwargs[:6]
+    experiment_kwargs = constructor_kwargs[6:]
+
+    assert len(baseline_kwargs) == 6
+    assert len(experiment_kwargs) == 6
+    assert [kwargs["alpha"] for kwargs in baseline_kwargs] == [0.1, 0.5, 0.9] * 2
+    assert [kwargs["alpha"] for kwargs in experiment_kwargs] == [0.1, 0.5, 0.9] * 2
+
+    for baseline, experiment in zip(baseline_kwargs, experiment_kwargs):
+        assert baseline["random_state"] == experiment["random_state"] == 123
+        assert baseline["n_estimators"] == experiment["n_estimators"] == 300
+        assert baseline["learning_rate"] == experiment["learning_rate"] == 0.05
+        assert baseline["num_leaves"] == experiment["num_leaves"] == 15
+        assert baseline["min_child_samples"] == experiment["min_child_samples"] == 20
+        assert baseline["objective"] == experiment["objective"] == "quantile"
+        assert baseline["alpha"] == experiment["alpha"]
 
 
 def test_retail_feature_experiment_has_identical_keys_and_actuals(
@@ -536,16 +619,12 @@ def test_retail_feature_experiment_has_identical_keys_and_actuals(
     for features in experiment_fit_frames:
         experiment_columns = set(features[0].columns)
         baseline_columns = set(forecast_retail.FEATURE_COLUMNS)
-        assert experiment_columns.difference(baseline_columns) == {
-            "seasonal_naive_forecast_14d"
-        }
+        assert experiment_columns.difference(baseline_columns) == {"seasonal_naive_forecast_14d"}
 
     for features in experiment_predict_frames:
         experiment_columns = set(features.columns)
         baseline_columns = set(forecast_retail.FEATURE_COLUMNS)
-        assert experiment_columns.difference(baseline_columns) == {
-            "seasonal_naive_forecast_14d"
-        }
+        assert experiment_columns.difference(baseline_columns) == {"seasonal_naive_forecast_14d"}
 
 
 def test_retail_feature_experiment_uses_separate_persistence_identifier() -> None:
@@ -562,6 +641,11 @@ def test_retail_feature_experiment_uses_separate_persistence_identifier() -> Non
             _retail_prediction_result(cutoff=cutoff, p50=9.0),
             model_name=forecast_retail.RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME,
         )
+        forecast_retail._persist_retail_backtest_predictions(
+            conn,
+            _retail_prediction_result(cutoff=cutoff, p50=10.0),
+            model_name=forecast_retail.RETAIL_QUANTILE_ROLL_SUM_14_MODEL_NAME,
+        )
         rows = conn.execute(
             """
             SELECT model_name, p50
@@ -576,6 +660,10 @@ def test_retail_feature_experiment_uses_separate_persistence_identifier() -> Non
         (
             forecast_retail.RETAIL_QUANTILE_MODEL_NAME,
             8.0,
+        ),
+        (
+            forecast_retail.RETAIL_QUANTILE_ROLL_SUM_14_MODEL_NAME,
+            10.0,
         ),
         (
             forecast_retail.RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME,
@@ -633,9 +721,59 @@ def test_retail_feature_experiment_runner_is_independent(
     assert captured["last_cutoff"] == "2011-11-10"
     assert captured["step_days"] == 14
     assert captured["feature_columns"] == forecast_retail.EXPERIMENT_FEATURE_COLUMNS
-    assert captured["model_name"] == (
-        forecast_retail.RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME
+    assert captured["model_name"] == (forecast_retail.RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME)
+
+
+def test_roll_sum_14_feature_experiment_runner_is_independent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = {}
+
+    def capture_backtest(
+        conn,
+        first_cutoff,
+        last_cutoff,
+        source_coverage_cutoff,
+        step_days,
+        settings,
+        feature_columns,
+        model_name,
+    ):
+        captured.update(
+            first_cutoff=first_cutoff,
+            last_cutoff=last_cutoff,
+            source_coverage_cutoff=source_coverage_cutoff,
+            step_days=step_days,
+            settings=settings,
+            feature_columns=feature_columns,
+            model_name=model_name,
+        )
+        return forecast_retail.RetailBacktestResult(
+            metrics=pd.DataFrame(),
+            predictions=pd.DataFrame(),
+        )
+
+    monkeypatch.setattr(
+        forecast_retail,
+        "run_retail_quantile_backtest",
+        capture_backtest,
     )
+
+    result = forecast_retail.run_retail_quantile_roll_sum_14_experiment(
+        None,
+        "2011-06-23",
+        "2011-11-10",
+        source_coverage_cutoff=date(2011, 12, 8),
+        step_days=14,
+        settings=Settings(seed=123),
+    )
+
+    assert isinstance(result, forecast_retail.RetailBacktestResult)
+    assert captured["first_cutoff"] == "2011-06-23"
+    assert captured["last_cutoff"] == "2011-11-10"
+    assert captured["step_days"] == 14
+    assert captured["feature_columns"] == (forecast_retail.ROLL_SUM_14_FEATURE_COLUMNS)
+    assert captured["model_name"] == (forecast_retail.RETAIL_QUANTILE_ROLL_SUM_14_MODEL_NAME)
 
 
 def test_seasonal_naive_is_deterministic_and_emits_no_intervals() -> None:
@@ -691,9 +829,10 @@ def test_seasonal_naive_uses_the_same_ten_rolling_origins_as_lightgbm(
     seasonal_result = forecast_retail.backtest_retail_seasonal_naive_examples(examples)
 
     assert len(seasonal_result.metrics) == 10
-    assert seasonal_result.metrics["cutoff_date"].tolist() == lightgbm_result.metrics[
-        "cutoff_date"
-    ].tolist()
+    assert (
+        seasonal_result.metrics["cutoff_date"].tolist()
+        == lightgbm_result.metrics["cutoff_date"].tolist()
+    )
     assert seasonal_result.predictions[["sku_id", "cutoff_date", "target_end_date"]].equals(
         lightgbm_result.predictions[["sku_id", "cutoff_date", "target_end_date"]]
     )

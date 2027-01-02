@@ -90,6 +90,11 @@ def build_retail_forecast_dataset(
                     ORDER BY sale_date
                     ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
                 ) AS seasonal_week_units,
+                SUM(COALESCE(gross_units_sold, 0)) OVER (
+                    PARTITION BY sku_id
+                    ORDER BY sale_date
+                    ROWS BETWEEN 13 PRECEDING AND CURRENT ROW
+                ) AS roll_sum_14,
                 AVG(gross_units_sold) OVER (
                     PARTITION BY sku_id
                     ORDER BY sale_date
@@ -136,6 +141,7 @@ def build_retail_forecast_dataset(
             f.lag_14,
             -- Repeat the cutoff's observed weekly profile for both forecast weeks.
             COALESCE(f.seasonal_week_units, 0.0) * 2.0 AS seasonal_naive_forecast_14d,
+            f.roll_sum_14,
             f.roll_mean_7,
             f.roll_mean_28,
             f.observed_sales_days_7,

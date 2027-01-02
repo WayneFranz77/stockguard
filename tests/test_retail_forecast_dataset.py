@@ -146,6 +146,67 @@ def test_missing_historical_sales_days_contribute_zero_to_seasonal_total(
     assert result.loc["SKU-B", "seasonal_naive_forecast_14d"] == 0.0
 
 
+def test_roll_sum_14_uses_exact_calendar_window(
+    retail_connection: duckdb.DuckDBPyConnection,
+) -> None:
+    retail_connection.execute("""
+        UPDATE retail_sales_canonical
+        SET units_sold = 1400
+        WHERE sku_id = 'SKU-A' AND sale_date = DATE '2025-01-17';
+        INSERT INTO retail_sales_canonical
+        VALUES ('SKU-A', DATE '2025-01-18', 23, 2.0, 'boundary.csv');
+    """)
+
+    result = _dataset(retail_connection).set_index("sku_id")
+
+    assert result.loc["SKU-A", "roll_sum_14"] == 62.0
+    assert result.loc["SKU-B", "roll_sum_14"] == 0.0
+
+    boundary_rows = retail_connection.execute("""
+        SELECT
+            COALESCE(SUM(CASE WHEN sale_date = DATE '2025-01-17'
+                THEN units_sold ELSE 0 END), 0) AS excluded_before_window,
+            COALESCE(SUM(CASE WHEN sale_date = DATE '2025-01-18'
+                THEN units_sold ELSE 0 END), 0) AS included_window_start,
+            COALESCE(SUM(CASE WHEN sale_date = DATE '2025-01-31'
+                THEN units_sold ELSE 0 END), 0) AS included_cutoff,
+            COALESCE(SUM(CASE WHEN sale_date = DATE '2025-02-01'
+                THEN units_sold ELSE 0 END), 0) AS excluded_after_cutoff
+        FROM retail_sales_canonical
+        WHERE sku_id = 'SKU-A'
+    """).fetchone()
+    assert boundary_rows == (1400.0, 23.0, 31.0, 2.0)
+
+    missing_calendar_days = retail_connection.execute("""
+        SELECT COUNT(*)
+        FROM generate_series(
+            DATE '2025-01-18',
+            DATE '2025-01-31',
+            INTERVAL '1 day'
+        ) AS d(sale_date)
+        LEFT JOIN v_retail_daily_sales AS s
+            ON s.sku_id = 'SKU-A'
+           AND s.sale_date = d.sale_date::DATE
+        WHERE s.gross_units_sold IS NULL
+    """).fetchone()[0]
+    assert missing_calendar_days == 10
+
+
+def test_roll_sum_14_isolated_by_sku(
+    retail_connection: duckdb.DuckDBPyConnection,
+) -> None:
+    before = _dataset(retail_connection).set_index("sku_id")
+
+    retail_connection.execute("""
+        UPDATE retail_sales_canonical
+        SET units_sold = 70000
+        WHERE sku_id = 'SKU-A' AND sale_date = DATE '2025-01-24'
+    """)
+
+    after = _dataset(retail_connection).set_index("sku_id")
+    assert before.loc["SKU-B", "roll_sum_14"] == after.loc["SKU-B", "roll_sum_14"]
+
+
 def test_sales_after_cutoff_do_not_change_features(
     retail_connection: duckdb.DuckDBPyConnection,
 ) -> None:
@@ -168,12 +229,16 @@ def test_sales_after_cutoff_do_not_change_features(
         "lag_7",
         "lag_14",
         "seasonal_naive_forecast_14d",
+        "roll_sum_14",
         "roll_mean_7",
         "roll_mean_28",
         "observed_sales_days_7",
         "observed_sales_days_28",
     ]
-    assert all((pd.isna(before[column]) and pd.isna(after[column])) or before[column] == after[column] for column in feature_columns)
+    assert all(
+        (pd.isna(before[column]) and pd.isna(after[column])) or before[column] == after[column]
+        for column in feature_columns
+    )
     assert after["target_gross_units_14d"] == before["target_gross_units_14d"] + 26995
 
 
@@ -184,6 +249,7 @@ def test_sku_history_features_are_isolated(
         "lag_1",
         "lag_7",
         "lag_14",
+        "roll_sum_14",
         "roll_mean_7",
         "roll_mean_28",
         "observed_sales_days_7",
@@ -198,7 +264,10 @@ def test_sku_history_features_are_isolated(
     """)
     after = _dataset(retail_connection).set_index("sku_id").loc["SKU-B"].to_dict()
 
-    assert all((pd.isna(before[column]) and pd.isna(after[column])) or before[column] == after[column] for column in feature_columns)
+    assert all(
+        (pd.isna(before[column]) and pd.isna(after[column])) or before[column] == after[column]
+        for column in feature_columns
+    )
 
 
 def test_incomplete_target_coverage_returns_null(

@@ -33,9 +33,11 @@ FEATURE_COLUMNS = (
 
 # Keep the baseline tuple unchanged; this is the only optional experiment feature set.
 EXPERIMENT_FEATURE_COLUMNS = FEATURE_COLUMNS + ("seasonal_naive_forecast_14d",)
+ROLL_SUM_14_FEATURE_COLUMNS = FEATURE_COLUMNS + ("roll_sum_14",)
 QUANTILES = (0.1, 0.5, 0.9)
 RETAIL_QUANTILE_MODEL_NAME = "lgbm_quantile_retail_v1"
 RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME = "lgbm_quantile_retail_v1_plus_seasonal_naive14"
+RETAIL_QUANTILE_ROLL_SUM_14_MODEL_NAME = "lgbm_quantile_retail_v1_plus_roll_sum14"
 
 
 @dataclass(frozen=True)
@@ -483,6 +485,27 @@ def run_retail_quantile_feature_experiment(
         settings,
         EXPERIMENT_FEATURE_COLUMNS,
         RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME,
+    )
+
+
+def run_retail_quantile_roll_sum_14_experiment(
+    conn: duckdb.DuckDBPyConnection,
+    first_cutoff_date: date | str,
+    last_cutoff_date: date | str,
+    source_coverage_cutoff: date | str = SOURCE_COVERAGE_CUTOFF,
+    step_days: int = INITIAL_STEP_DAYS,
+    settings: Settings | None = None,
+) -> RetailBacktestResult:
+    """Run only the trailing 14-day demand-total feature experiment."""
+    return run_retail_quantile_backtest(
+        conn,
+        first_cutoff_date,
+        last_cutoff_date,
+        source_coverage_cutoff,
+        step_days,
+        settings,
+        ROLL_SUM_14_FEATURE_COLUMNS,
+        RETAIL_QUANTILE_ROLL_SUM_14_MODEL_NAME,
     )
 
 
