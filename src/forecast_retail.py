@@ -31,6 +31,7 @@ FEATURE_COLUMNS = (
     "observed_sales_days_28",
 )
 QUANTILES = (0.1, 0.5, 0.9)
+RETAIL_QUANTILE_MODEL_NAME = "lgbm_quantile_retail_v1"
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,96 @@ def calculate_point_forecast_metrics(y_true: np.ndarray, prediction: np.ndarray)
         "point_mae": float(np.mean(np.abs(y_true - prediction))),
         "point_signed_bias": float(np.mean(prediction - y_true)),
     }
+
+
+def _ensure_retail_backtest_predictions_table(
+    conn: duckdb.DuckDBPyConnection,
+) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS retail_backtest_predictions (
+            sku_id VARCHAR NOT NULL,
+            cutoff_date DATE NOT NULL,
+            target_end_date DATE NOT NULL,
+            actual DOUBLE NOT NULL,
+            p10 DOUBLE NOT NULL,
+            p50 DOUBLE NOT NULL,
+            p90 DOUBLE NOT NULL,
+            horizon_days INTEGER NOT NULL,
+            model_name VARCHAR NOT NULL,
+            PRIMARY KEY (sku_id, cutoff_date, horizon_days, model_name)
+        )
+        """
+    )
+
+
+def _persist_retail_backtest_predictions(
+    conn: duckdb.DuckDBPyConnection,
+    result: RetailBacktestResult,
+    horizon_days: int = FORECAST_HORIZON_DAYS,
+    model_name: str = RETAIL_QUANTILE_MODEL_NAME,
+) -> None:
+    required = {
+        "sku_id",
+        "cutoff_date",
+        "target_end_date",
+        "actual",
+        "p10",
+        "p50",
+        "p90",
+    }
+    missing = required.difference(result.predictions.columns)
+    if missing:
+        raise ValueError(
+            f"retail backtest predictions are missing columns: {sorted(missing)}"
+        )
+    if result.predictions.empty:
+        raise ValueError("retail backtest predictions are empty")
+
+    replacements = result.predictions.loc[:, sorted(required)].copy()
+    replacements["horizon_days"] = horizon_days
+    replacements["model_name"] = model_name
+
+    _ensure_retail_backtest_predictions_table(conn)
+    conn.register("retail_prediction_replacements", replacements)
+    try:
+        conn.execute("BEGIN TRANSACTION")
+        # Replace only matching run keys so other horizons and models remain intact.
+        conn.execute(
+            """
+            DELETE FROM retail_backtest_predictions
+            WHERE EXISTS (
+                SELECT 1
+                FROM retail_prediction_replacements AS replacement
+                WHERE retail_backtest_predictions.sku_id = replacement.sku_id
+                  AND retail_backtest_predictions.cutoff_date = replacement.cutoff_date
+                  AND retail_backtest_predictions.horizon_days = replacement.horizon_days
+                  AND retail_backtest_predictions.model_name = replacement.model_name
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO retail_backtest_predictions
+            SELECT
+                sku_id,
+                cutoff_date,
+                target_end_date,
+                actual,
+                p10,
+                p50,
+                p90,
+                horizon_days,
+                model_name
+            FROM retail_prediction_replacements
+            """
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.unregister("retail_prediction_replacements")
 
 
 def _validate_forecast_examples(examples: pd.DataFrame, validate_features: bool = True) -> None:
@@ -337,7 +428,13 @@ def run_retail_quantile_backtest(
     """Build historical examples and run the in-memory quantile backtest."""
     cutoffs = generate_forecast_cutoffs(first_cutoff_date, last_cutoff_date, step_days)
     examples = build_retail_forecast_examples(conn, cutoffs, source_coverage_cutoff)
-    return backtest_retail_examples(examples, settings)
+    result = backtest_retail_examples(examples, settings)
+    _persist_retail_backtest_predictions(
+        conn,
+        result,
+        horizon_days=FORECAST_HORIZON_DAYS,
+    )
+    return result
 
 
 def run_retail_seasonal_naive_backtest(

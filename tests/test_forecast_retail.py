@@ -2,6 +2,7 @@
 
 from datetime import date
 
+import duckdb
 import numpy as np
 import pandas as pd
 import pytest
@@ -197,6 +198,246 @@ def test_point_metrics_match_the_lightgbm_p50_definitions() -> None:
 
     assert metrics["point_mae"] == 2.0
     assert metrics["point_signed_bias"] == 0.0
+
+
+def _retail_prediction_result(
+    *,
+    cutoff: date,
+    sku_id: str = "SKU-A",
+    actual: float = 10.0,
+    p10: float = 8.0,
+    p50: float | None = 8.0,
+    p90: float = 12.0,
+) -> forecast_retail.RetailBacktestResult:
+    target_end = cutoff + pd.Timedelta(days=14)
+    predictions = pd.DataFrame(
+        [
+            {
+                "sku_id": sku_id,
+                "cutoff_date": cutoff,
+                "target_end_date": target_end,
+                "actual": actual,
+                "p10": p10,
+                "p50": p50,
+                "p90": p90,
+            }
+        ]
+    )
+    return forecast_retail.RetailBacktestResult(
+        metrics=pd.DataFrame(),
+        predictions=predictions,
+    )
+
+
+def test_retail_backtest_predictions_persist_correct_values() -> None:
+    conn = duckdb.connect(":memory:")
+    cutoff = date(2020, 1, 15)
+    result = _retail_prediction_result(cutoff=cutoff)
+    try:
+        forecast_retail._persist_retail_backtest_predictions(conn, result)
+        persisted = conn.execute(
+            """
+            SELECT sku_id, cutoff_date, target_end_date, actual, p10, p50, p90,
+                   horizon_days, model_name
+            FROM retail_backtest_predictions
+            """
+        ).fetchdf()
+    finally:
+        conn.close()
+
+    assert persisted.to_dict(orient="records") == [
+        {
+            "sku_id": "SKU-A",
+            "cutoff_date": pd.Timestamp(cutoff),
+            "target_end_date": pd.Timestamp(cutoff + pd.Timedelta(days=14)),
+            "actual": 10.0,
+            "p10": 8.0,
+            "p50": 8.0,
+            "p90": 12.0,
+            "horizon_days": 14,
+            "model_name": forecast_retail.RETAIL_QUANTILE_MODEL_NAME,
+        }
+    ]
+
+
+def test_retail_backtest_predictions_replacement_is_idempotent() -> None:
+    conn = duckdb.connect(":memory:")
+    cutoff = date(2020, 1, 15)
+    result = _retail_prediction_result(cutoff=cutoff, p50=8.0)
+    try:
+        forecast_retail._persist_retail_backtest_predictions(conn, result)
+        forecast_retail._persist_retail_backtest_predictions(
+            conn,
+            _retail_prediction_result(cutoff=cutoff, p50=9.0),
+        )
+        count = conn.execute(
+            "SELECT COUNT(*) FROM retail_backtest_predictions"
+        ).fetchone()[0]
+        p50 = conn.execute(
+            "SELECT p50 FROM retail_backtest_predictions"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    assert count == 1
+    assert p50 == 9.0
+
+
+def test_retail_backtest_predictions_preserve_unrelated_runs() -> None:
+    conn = duckdb.connect(":memory:")
+    cutoff = date(2020, 1, 15)
+    try:
+        forecast_retail._persist_retail_backtest_predictions(
+            conn,
+            _retail_prediction_result(cutoff=cutoff),
+            horizon_days=14,
+            model_name="lgbm_quantile_retail_v1",
+        )
+        forecast_retail._persist_retail_backtest_predictions(
+            conn,
+            _retail_prediction_result(cutoff=cutoff, p50=10.0),
+            horizon_days=14,
+            model_name="comparison_model",
+        )
+        forecast_retail._persist_retail_backtest_predictions(
+            conn,
+            _retail_prediction_result(cutoff=cutoff, p50=12.0),
+            horizon_days=7,
+            model_name="comparison_model",
+        )
+        forecast_retail._persist_retail_backtest_predictions(
+            conn,
+            _retail_prediction_result(cutoff=cutoff, p50=9.0),
+            horizon_days=14,
+            model_name="lgbm_quantile_retail_v1",
+        )
+        rows = conn.execute(
+            """
+            SELECT sku_id, cutoff_date, horizon_days, model_name, p50
+            FROM retail_backtest_predictions
+            ORDER BY horizon_days, model_name
+            """
+        ).fetchdf()
+    finally:
+        conn.close()
+
+    assert rows.to_dict(orient="records") == [
+        {
+            "sku_id": "SKU-A",
+            "cutoff_date": pd.Timestamp(cutoff),
+            "horizon_days": 7,
+            "model_name": "comparison_model",
+            "p50": 12.0,
+        },
+        {
+            "sku_id": "SKU-A",
+            "cutoff_date": pd.Timestamp(cutoff),
+            "horizon_days": 14,
+            "model_name": "comparison_model",
+            "p50": 10.0,
+        },
+        {
+            "sku_id": "SKU-A",
+            "cutoff_date": pd.Timestamp(cutoff),
+            "horizon_days": 14,
+            "model_name": "lgbm_quantile_retail_v1",
+            "p50": 9.0,
+        },
+    ]
+
+
+def test_retail_backtest_predictions_transaction_rolls_back() -> None:
+    conn = duckdb.connect(":memory:")
+    cutoff = date(2020, 1, 15)
+    try:
+        forecast_retail._persist_retail_backtest_predictions(
+            conn,
+            _retail_prediction_result(cutoff=cutoff, p50=8.0),
+        )
+
+        invalid = _retail_prediction_result(cutoff=cutoff, p50=None)
+        with pytest.raises(duckdb.ConstraintException):
+            forecast_retail._persist_retail_backtest_predictions(conn, invalid)
+
+        original = conn.execute(
+            """
+            SELECT actual, p10, p50, p90, horizon_days, model_name
+            FROM retail_backtest_predictions
+            """
+        ).fetchone()
+        count = conn.execute(
+            "SELECT COUNT(*) FROM retail_backtest_predictions"
+        ).fetchone()[0]
+        usable = conn.execute("SELECT 1").fetchone()[0]
+    finally:
+        conn.close()
+
+    assert original == (
+        10.0,
+        8.0,
+        8.0,
+        12.0,
+        14,
+        forecast_retail.RETAIL_QUANTILE_MODEL_NAME,
+    )
+    assert count == 1
+    assert usable == 1
+
+
+def test_retail_backtest_predictions_reproduce_pooled_metrics() -> None:
+    conn = duckdb.connect(":memory:")
+    result = forecast_retail.RetailBacktestResult(
+        metrics=pd.DataFrame(),
+        predictions=pd.DataFrame(
+            [
+                {
+                    "sku_id": "SKU-A",
+                    "cutoff_date": date(2020, 1, 15),
+                    "target_end_date": date(2020, 1, 29),
+                    "actual": 0.0,
+                    "p10": 0.0,
+                    "p50": 2.0,
+                    "p90": 4.0,
+                },
+                {
+                    "sku_id": "SKU-B",
+                    "cutoff_date": date(2020, 1, 15),
+                    "target_end_date": date(2020, 1, 29),
+                    "actual": 10.0,
+                    "p10": 6.0,
+                    "p50": 8.0,
+                    "p90": 12.0,
+                },
+            ]
+        ),
+    )
+    try:
+        forecast_retail._persist_retail_backtest_predictions(conn, result)
+        mae, bias = conn.execute(
+            """
+            SELECT
+                AVG(ABS(p50 - actual)),
+                AVG(p50 - actual)
+            FROM retail_backtest_predictions
+            """
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert mae == pytest.approx(2.0)
+    assert bias == pytest.approx(0.0)
+
+
+def test_retail_holdout_cutoff_remains_out_of_evaluation_origins() -> None:
+    cutoffs = forecast_retail.generate_forecast_cutoffs(
+        "2011-07-07",
+        "2011-11-10",
+        step_days=14,
+    )
+
+    assert len(cutoffs) == 10
+    assert cutoffs[-1] == date(2011, 11, 10)
+    assert date(2011, 11, 24) not in cutoffs
 
 
 def test_seasonal_naive_is_deterministic_and_emits_no_intervals() -> None:
