@@ -723,6 +723,24 @@ StockGuard is a portfolio engineering project and is not currently represented a
 
 ---
 
+## Stage 7: RAG-Powered Supply Chain Intelligence
+
+**Status: Planned, not implemented.**
+
+**Optional milestone**
+
+Develop a lightweight retrieval-augmented assistant that explains StockGuard inventory recommendations using validated forecasting and optimisation outputs and retrieved supplier documentation.
+
+Requirements:
+
+- Retrieve supplier agreements, purchasing policies, and operational procedures.
+- Provide source-referenced explanations.
+- Keep forecasting and optimisation calculations outside the language model.
+- Evaluate retrieval quality and factual accuracy.
+- Prefer local, low-cost infrastructure.
+
+---
+
 ## 15. License
 
 This project is licensed under the MIT License.
