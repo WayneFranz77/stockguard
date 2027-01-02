@@ -30,8 +30,12 @@ FEATURE_COLUMNS = (
     "observed_sales_days_7",
     "observed_sales_days_28",
 )
+
+# Keep the baseline tuple unchanged; this is the only optional experiment feature set.
+EXPERIMENT_FEATURE_COLUMNS = FEATURE_COLUMNS + ("seasonal_naive_forecast_14d",)
 QUANTILES = (0.1, 0.5, 0.9)
 RETAIL_QUANTILE_MODEL_NAME = "lgbm_quantile_retail_v1"
+RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME = "lgbm_quantile_retail_v1_plus_seasonal_naive14"
 
 
 @dataclass(frozen=True)
@@ -90,7 +94,10 @@ def build_retail_forecast_examples(
     """Build and concatenate examples at the requested historical cutoffs."""
     if not cutoff_dates:
         raise ValueError("cutoff_dates must contain at least one cutoff")
-    examples = [build_retail_forecast_dataset(conn, cutoff, source_coverage_cutoff) for cutoff in cutoff_dates]
+    examples = [
+        build_retail_forecast_dataset(conn, cutoff, source_coverage_cutoff)
+        for cutoff in cutoff_dates
+    ]
     return pd.concat(examples, ignore_index=True)
 
 
@@ -120,7 +127,9 @@ def calculate_retail_metrics(
     }
 
 
-def calculate_point_forecast_metrics(y_true: np.ndarray, prediction: np.ndarray) -> dict[str, float]:
+def calculate_point_forecast_metrics(
+    y_true: np.ndarray, prediction: np.ndarray
+) -> dict[str, float]:
     """Calculate point MAE and signed bias using the retail P50 definitions."""
     if len(y_true) == 0:
         raise ValueError("metrics require at least one complete target")
@@ -168,9 +177,7 @@ def _persist_retail_backtest_predictions(
     }
     missing = required.difference(result.predictions.columns)
     if missing:
-        raise ValueError(
-            f"retail backtest predictions are missing columns: {sorted(missing)}"
-        )
+        raise ValueError(f"retail backtest predictions are missing columns: {sorted(missing)}")
     if result.predictions.empty:
         raise ValueError("retail backtest predictions are empty")
 
@@ -246,21 +253,25 @@ def _validate_forecast_examples(examples: pd.DataFrame, validate_features: bool 
         raise ValueError("complete forecast targets must be non-negative")
 
 
-def _feature_frame(rows: pd.DataFrame) -> pd.DataFrame:
-    missing_columns = set(FEATURE_COLUMNS).difference(rows.columns)
+def _feature_frame(
+    rows: pd.DataFrame,
+    feature_columns: tuple[str, ...] = FEATURE_COLUMNS,
+) -> pd.DataFrame:
+    missing_columns = set(feature_columns).difference(rows.columns)
     if missing_columns:
         raise ValueError(f"forecast examples are missing features: {sorted(missing_columns)}")
     # Keep null feature values as NaN; LightGBM handles them natively.
-    return rows.loc[:, list(FEATURE_COLUMNS)].astype("float64")
+    return rows.loc[:, list(feature_columns)].astype("float64")
 
 
 def _predict_quantiles(
     train: pd.DataFrame,
     evaluate: pd.DataFrame,
     seed: int,
+    feature_columns: tuple[str, ...] = FEATURE_COLUMNS,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    x_train = _feature_frame(train)
-    x_evaluate = _feature_frame(evaluate)
+    x_train = _feature_frame(train, feature_columns)
+    x_evaluate = _feature_frame(evaluate, feature_columns)
     y_train = train[TARGET_COLUMN].to_numpy(dtype=float)
     raw_predictions = []
 
@@ -288,9 +299,10 @@ def _predict_quantiles(
 def backtest_retail_examples(
     examples: pd.DataFrame,
     settings: Settings | None = None,
+    feature_columns: tuple[str, ...] = FEATURE_COLUMNS,
 ) -> RetailBacktestResult:
     """Evaluate every cutoff after the first using only labels available then."""
-    required = {"sku_id", "cutoff_date", "target_end_date", TARGET_COLUMN, *FEATURE_COLUMNS}
+    required = {"sku_id", "cutoff_date", "target_end_date", TARGET_COLUMN, *feature_columns}
     missing_columns = required.difference(examples.columns)
     if missing_columns:
         raise ValueError(f"forecast examples are missing columns: {sorted(missing_columns)}")
@@ -311,15 +323,28 @@ def backtest_retail_examples(
     # The first cutoff establishes the initial historical examples; later cutoffs
     # are evaluation origins with at least one possible prior target window.
     for evaluation_cutoff in cutoffs[1:]:
-        training = rows[(rows["cutoff_date"] < evaluation_cutoff) & (rows["target_end_date"] <= evaluation_cutoff)].dropna(subset=[TARGET_COLUMN, "target_end_date"])
-        evaluation = rows[rows["cutoff_date"] == evaluation_cutoff].dropna(subset=[TARGET_COLUMN, "target_end_date"])
+        training = rows[
+            (rows["cutoff_date"] < evaluation_cutoff)
+            & (rows["target_end_date"] <= evaluation_cutoff)
+        ].dropna(subset=[TARGET_COLUMN, "target_end_date"])
+        evaluation = rows[rows["cutoff_date"] == evaluation_cutoff].dropna(
+            subset=[TARGET_COLUMN, "target_end_date"]
+        )
         if evaluation.empty:
             continue
         if training.empty:
-            raise ValueError(f"no complete training targets are available by " f"evaluation cutoff {evaluation_cutoff.date()}")
+            raise ValueError(
+                f"no complete training targets are available by "
+                f"evaluation cutoff {evaluation_cutoff.date()}"
+            )
 
         y_true = evaluation[TARGET_COLUMN].to_numpy(dtype=float)
-        p10, p50, p90 = _predict_quantiles(training, evaluation, cfg.seed)
+        p10, p50, p90 = _predict_quantiles(
+            training,
+            evaluation,
+            cfg.seed,
+            feature_columns,
+        )
         metrics_records.append(
             {
                 "cutoff_date": evaluation_cutoff.date(),
@@ -424,17 +449,41 @@ def run_retail_quantile_backtest(
     source_coverage_cutoff: date | str = SOURCE_COVERAGE_CUTOFF,
     step_days: int = INITIAL_STEP_DAYS,
     settings: Settings | None = None,
+    feature_columns: tuple[str, ...] = FEATURE_COLUMNS,
+    model_name: str = RETAIL_QUANTILE_MODEL_NAME,
 ) -> RetailBacktestResult:
     """Build historical examples and run the in-memory quantile backtest."""
     cutoffs = generate_forecast_cutoffs(first_cutoff_date, last_cutoff_date, step_days)
     examples = build_retail_forecast_examples(conn, cutoffs, source_coverage_cutoff)
-    result = backtest_retail_examples(examples, settings)
+    result = backtest_retail_examples(examples, settings, feature_columns)
     _persist_retail_backtest_predictions(
         conn,
         result,
         horizon_days=FORECAST_HORIZON_DAYS,
+        model_name=model_name,
     )
     return result
+
+
+def run_retail_quantile_feature_experiment(
+    conn: duckdb.DuckDBPyConnection,
+    first_cutoff_date: date | str,
+    last_cutoff_date: date | str,
+    source_coverage_cutoff: date | str = SOURCE_COVERAGE_CUTOFF,
+    step_days: int = INITIAL_STEP_DAYS,
+    settings: Settings | None = None,
+) -> RetailBacktestResult:
+    """Run only the seasonal-naive feature experiment."""
+    return run_retail_quantile_backtest(
+        conn,
+        first_cutoff_date,
+        last_cutoff_date,
+        source_coverage_cutoff,
+        step_days,
+        settings,
+        EXPERIMENT_FEATURE_COLUMNS,
+        RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME,
+    )
 
 
 def run_retail_seasonal_naive_backtest(

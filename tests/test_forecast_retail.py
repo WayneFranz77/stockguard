@@ -440,6 +440,204 @@ def test_retail_holdout_cutoff_remains_out_of_evaluation_origins() -> None:
     assert date(2011, 11, 24) not in cutoffs
 
 
+def test_retail_feature_experiment_preserves_baseline_features() -> None:
+    assert forecast_retail.FEATURE_COLUMNS == (
+        "gross_units_sold_at_cutoff",
+        "is_missing_sales_record_at_cutoff",
+        "lag_1",
+        "lag_7",
+        "lag_14",
+        "roll_mean_7",
+        "roll_mean_28",
+        "observed_sales_days_7",
+        "observed_sales_days_28",
+    )
+    assert forecast_retail.EXPERIMENT_FEATURE_COLUMNS == (
+        *forecast_retail.FEATURE_COLUMNS,
+        "seasonal_naive_forecast_14d",
+    )
+    assert len(forecast_retail.EXPERIMENT_FEATURE_COLUMNS) == (
+        len(forecast_retail.FEATURE_COLUMNS) + 1
+    )
+
+
+def test_retail_feature_experiment_has_identical_keys_and_actuals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_features = []
+    baseline_fit_frames = []
+    baseline_predict_frames = []
+    experiment_fit_frames = []
+    experiment_predict_frames = []
+    current_fit_frames = baseline_fit_frames
+    current_predict_frames = baseline_predict_frames
+
+    class CaptureModel:
+        def __init__(self, **kwargs):
+            captured_features.append(kwargs)
+
+        def fit(self, features, targets):
+            current_fit_frames.append((features.copy(), targets.copy()))
+
+        def predict(self, features):
+            current_predict_frames.append(features.copy())
+            return np.ones(len(features))
+
+    monkeypatch.setattr(forecast_retail.lgb, "LGBMRegressor", CaptureModel)
+    examples = _examples()
+
+    baseline = forecast_retail.backtest_retail_examples(examples, Settings(seed=123))
+
+    current_fit_frames = experiment_fit_frames
+    current_predict_frames = experiment_predict_frames
+    experiment = forecast_retail.backtest_retail_examples(
+        examples,
+        Settings(seed=123),
+        forecast_retail.EXPERIMENT_FEATURE_COLUMNS,
+    )
+
+    pd.testing.assert_frame_equal(
+        baseline.predictions[["sku_id", "cutoff_date", "target_end_date", "actual"]],
+        experiment.predictions[["sku_id", "cutoff_date", "target_end_date", "actual"]],
+    )
+
+    assert len(captured_features) == 12
+    assert all(item["random_state"] == 123 for item in captured_features)
+    assert all(
+        item["n_estimators"] == 300
+        and item["learning_rate"] == 0.05
+        and item["num_leaves"] == 15
+        and item["min_child_samples"] == 20
+        for item in captured_features
+    )
+
+    for features, targets in baseline_fit_frames:
+        assert tuple(features.columns) == forecast_retail.FEATURE_COLUMNS
+        assert len(features) == len(targets)
+
+    for features in baseline_predict_frames:
+        assert tuple(features.columns) == forecast_retail.FEATURE_COLUMNS
+
+    for features, targets in experiment_fit_frames:
+        assert tuple(features.columns) == forecast_retail.EXPERIMENT_FEATURE_COLUMNS
+        assert len(features) == len(targets)
+
+    for features in experiment_predict_frames:
+        assert tuple(features.columns) == forecast_retail.EXPERIMENT_FEATURE_COLUMNS
+
+    baseline_fit_rows = [len(features) for features, _ in baseline_fit_frames]
+    experiment_fit_rows = [len(features) for features, _ in experiment_fit_frames]
+    assert experiment_fit_rows == baseline_fit_rows
+
+    baseline_predict_rows = [len(features) for features in baseline_predict_frames]
+    experiment_predict_rows = [len(features) for features in experiment_predict_frames]
+    assert experiment_predict_rows == baseline_predict_rows
+
+    for features in experiment_fit_frames:
+        experiment_columns = set(features[0].columns)
+        baseline_columns = set(forecast_retail.FEATURE_COLUMNS)
+        assert experiment_columns.difference(baseline_columns) == {
+            "seasonal_naive_forecast_14d"
+        }
+
+    for features in experiment_predict_frames:
+        experiment_columns = set(features.columns)
+        baseline_columns = set(forecast_retail.FEATURE_COLUMNS)
+        assert experiment_columns.difference(baseline_columns) == {
+            "seasonal_naive_forecast_14d"
+        }
+
+
+def test_retail_feature_experiment_uses_separate_persistence_identifier() -> None:
+    conn = duckdb.connect(":memory:")
+    cutoff = date(2020, 1, 15)
+    try:
+        forecast_retail._persist_retail_backtest_predictions(
+            conn,
+            _retail_prediction_result(cutoff=cutoff, p50=8.0),
+            model_name=forecast_retail.RETAIL_QUANTILE_MODEL_NAME,
+        )
+        forecast_retail._persist_retail_backtest_predictions(
+            conn,
+            _retail_prediction_result(cutoff=cutoff, p50=9.0),
+            model_name=forecast_retail.RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME,
+        )
+        rows = conn.execute(
+            """
+            SELECT model_name, p50
+            FROM retail_backtest_predictions
+            ORDER BY model_name
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert rows == [
+        (
+            forecast_retail.RETAIL_QUANTILE_MODEL_NAME,
+            8.0,
+        ),
+        (
+            forecast_retail.RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME,
+            9.0,
+        ),
+    ]
+
+
+def test_retail_feature_experiment_runner_is_independent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = {}
+
+    def capture_backtest(
+        conn,
+        first_cutoff,
+        last_cutoff,
+        source_coverage_cutoff,
+        step_days,
+        settings,
+        feature_columns,
+        model_name,
+    ):
+        captured.update(
+            first_cutoff=first_cutoff,
+            last_cutoff=last_cutoff,
+            source_coverage_cutoff=source_coverage_cutoff,
+            step_days=step_days,
+            settings=settings,
+            feature_columns=feature_columns,
+            model_name=model_name,
+        )
+        return forecast_retail.RetailBacktestResult(
+            metrics=pd.DataFrame(),
+            predictions=pd.DataFrame(),
+        )
+
+    monkeypatch.setattr(
+        forecast_retail,
+        "run_retail_quantile_backtest",
+        capture_backtest,
+    )
+
+    result = forecast_retail.run_retail_quantile_feature_experiment(
+        None,
+        "2011-06-23",
+        "2011-11-10",
+        source_coverage_cutoff=date(2011, 12, 8),
+        step_days=14,
+        settings=Settings(seed=123),
+    )
+
+    assert isinstance(result, forecast_retail.RetailBacktestResult)
+    assert captured["first_cutoff"] == "2011-06-23"
+    assert captured["last_cutoff"] == "2011-11-10"
+    assert captured["step_days"] == 14
+    assert captured["feature_columns"] == forecast_retail.EXPERIMENT_FEATURE_COLUMNS
+    assert captured["model_name"] == (
+        forecast_retail.RETAIL_QUANTILE_EXPERIMENT_MODEL_NAME
+    )
+
+
 def test_seasonal_naive_is_deterministic_and_emits_no_intervals() -> None:
     examples = _examples()
 
