@@ -177,6 +177,25 @@ cross-environment reproducibility or evidence that the model is production-ready
 **Holdout boundary:** 2011-11-24 is excluded as an evaluation origin. It is the
 final target-window end date for the 2011-11-10 evaluation cutoff.
 
+#### Matched Real-Data Feature and Objective Diagnostics
+
+The following controlled comparisons used the same 45,512 SKU/cutoff/target
+rows and the same 14-day rolling-origin evaluation:
+
+| Model or diagnostic | Pooled MAE (units) | Pooled signed bias (units) |
+|---|---:|---:|
+| Baseline LightGBM P50 | 30.589175 | -17.502306 |
+| Seasonal-naive feature | 30.508887 | -17.482586 |
+| `roll_sum_14` feature | 30.539419 | -17.444101 |
+| Conditional mean | 33.347736 | -3.719927 |
+
+The feature experiments changed MAE only marginally. The conditional-mean
+diagnostic reduced signed underforecasting and RMSE but increased MAE
+relative to the P50 baseline,
+demonstrating a trade-off between absolute-error accuracy and signed bias.
+Retrospective volume segmentation is used only for analysis; it is not an
+operational cutoff-safe model feature.
+
 ### 1.6 Guardrailed Planning Brief
 
 **File:** `src/brief.py`
@@ -210,7 +229,10 @@ The objective is to make forecasting and optimisation results easier to interpre
 | Testing          | `tests/`                             | Regression and integration tests           |
 | CI               | `.github/workflows/ci.yml`          | Ruff and pytest validation                 |
 
-The original forecasting pipeline and the newer canonical retail ingestion pipeline are currently separate.
+The original sample-data forecasting pipeline and the newer canonical retail
+pipeline are currently separate. Canonical retail forecasting is implemented
+and evaluated offline; integration with real-data inventory optimisation remains
+a future milestone.
 
 The canonical retail forecast results below are an offline historical benchmark; canonical forecasts are not yet integrated with the inventory optimisation results.
 
@@ -384,9 +406,9 @@ Ruff also passed after correcting two unused-variable warnings.
 
 ### Stage 3: UCI Online Retail II Batch Ingestion
 
-**Status: Excel ingestion implement** and validated locally.**
+**Status: Completed and validated locally.**
 
-**Branch:** `feat/stage3-retail-forecast`
+**Original implementation branch:** `feat/stage3-retail-forecast`
 
 **Implementation:** `src/ingest_retail.py`
 
@@ -430,9 +452,10 @@ existing StockGuard database.
 #### Current Limitations
 
 - Progress reporting is not yet implemented.
-- Real-data forecasting and optimisation remain future milestones.
+- Canonical retail forecasting is implemented as an offline historical benchmark.
+- Real-data inventory optimisation integration remains a future milestone.
 - Full-dataset ingestion performance has been measured in one local run.
-- Retail feature engineering requires further validation.
+- Historical feature experiments remain reproducibility-sensitive and are not production-ready.
 
 ---
 
@@ -501,6 +524,10 @@ External retail datasets are not bundled with the repository.
 ---
 
 ## 6. Initial Forecasting Evaluation
+
+Sections 6-8 describe reproducible sample-data forecasting and synthetic
+inventory optimisation experiments. They are separate from the canonical
+real-data retail forecasting benchmark.
 
 The initial evaluation used a reproducible sample dataset containing 12 SKUs and 360 holdout observations.
 
@@ -629,12 +656,24 @@ This allowed differences in expected inventory costs to emerge.
 The initial 80% prediction interval achieved only 71.1% coverage.
 
 Rolling-origin evaluation also showed substantial variation in interval coverage.
+Historical real-data P90 evaluation reached 86.49% pooled P10/P90 coverage,
+but coverage for the highest-volume retrospective quartile was 72.95%, with
+21.26% P90 exceedance. This demonstrates volume-dependent interval coverage
+rather than a single pooled calibration result.
 
 **Potential improvements**
 
 - Split-conformal calibration.
 - Coverage monitoring.
 - Additional temporal validation.
+
+**Global frozen-offset decision**
+
+A historical P90 residual calibration was investigated and produced a frozen
+global offset of only **0.272296 units**. It was not implemented because the
+offset was too small to meaningfully address high-volume upper-tail
+underprediction. Retrospective volume segmentation is diagnostic only; operational
+calibration must use cutoff-safe historical features.
 
 **Lesson:** Good point-forecast accuracy does not guarantee calibrated uncertainty estimates.
 
