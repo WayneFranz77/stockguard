@@ -148,6 +148,35 @@ These are historical rolling-origin results and do not establish future
 forecasting performance. The final holdout origin, **2011-11-24**, remains
 untouched and was not evaluated.
 
+#### Reproducibility Verification
+
+The corrected historical retail evaluation used:
+
+- Seed training cutoff: **2011-06-23**
+- First evaluation origin: **2011-07-07**
+- Final evaluation origin: **2011-11-10**
+- Rolling step: **14 days**
+- Forecast horizon: **14 days**
+- Evaluation origins: **10**
+- Prediction rows: **45,512**
+
+Two repeated runs using the same local environment and database snapshot
+produced **45,512** prediction records with no missing records and no differing
+actual/P10/P50/P90 values. The current reproducible LightGBM P50 results are:
+
+| Metric | Current result |
+|---|---:|
+| Pooled P50 MAE (units) | 30.589175 |
+| Pooled signed bias (forecast - actual) | -17.502306 |
+
+The original README benchmark remains the historical result reported above:
+MAE **30.251862** and signed bias **-18.778618**. The difference between these
+two runs has not been conclusively explained and should not be interpreted as
+cross-environment reproducibility or evidence that the model is production-ready.
+
+**Holdout boundary:** 2011-11-24 is excluded as an evaluation origin. It is the
+final target-window end date for the 2011-11-10 evaluation cutoff.
+
 ### 1.6 Guardrailed Planning Brief
 
 **File:** `src/brief.py`
